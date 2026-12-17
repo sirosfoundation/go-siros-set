@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"sort"
 	"strconv"
 )
@@ -37,9 +38,30 @@ type StatusListEntry struct {
 }
 
 // Validate reports whether this entry can address a credential.
+//
+// The URI has to be one a consumer can actually fetch. A record whose
+// revocation handle does not resolve is signed, permanent, and useless
+// for the one job this event exists to make possible, so the check
+// happens before the record is built rather than when someone tries to
+// revoke.
 func (s StatusListEntry) Validate() error {
 	if s.URI == "" {
 		return fmt.Errorf("set: status list entry has no uri")
+	}
+	u, err := url.Parse(s.URI)
+	if err != nil {
+		return fmt.Errorf("set: status list uri %q is not a URI: %w", s.URI, err)
+	}
+	if !u.IsAbs() {
+		return fmt.Errorf(
+			"set: status list uri %q is not absolute; a consumer has no base to resolve it against", s.URI)
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return fmt.Errorf(
+			"set: status list uri %q has scheme %q; a status list is fetched over http or https", s.URI, u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("set: status list uri %q has no host", s.URI)
 	}
 	if s.Index < 0 {
 		return fmt.Errorf("set: status list index %d is negative", s.Index)
@@ -228,15 +250,21 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 		buf.Write(encoded)
 		return nil
 	case json.Number:
-		if _, err := t.Int64(); err != nil {
-			if _, uerr := strconv.ParseUint(t.String(), 10, 64); uerr != nil {
-				return fmt.Errorf(
-					"set: cannot hash the non-integer number %s: two runtimes need not print it alike, "+
-						"so the digest would not match the one a consumer computes", t.String())
-			}
+		// Write the value, not the literal. "-0" and "0" are the same
+		// integer but different text, and a consumer reconstructing the
+		// claim as an integer would never match a digest taken over the
+		// spelling it happened to arrive in.
+		if i, err := t.Int64(); err == nil {
+			buf.WriteString(strconv.FormatInt(i, 10))
+			return nil
 		}
-		buf.WriteString(t.String())
-		return nil
+		if u, err := strconv.ParseUint(t.String(), 10, 64); err == nil {
+			buf.WriteString(strconv.FormatUint(u, 10))
+			return nil
+		}
+		return fmt.Errorf(
+			"set: cannot hash the non-integer number %s: two runtimes need not print it alike, "+
+				"so the digest would not match the one a consumer computes", t.String())
 	case []any:
 		buf.WriteByte('[')
 		for i, item := range t {

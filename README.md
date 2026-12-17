@@ -160,8 +160,11 @@ all, so a consumer joins on the value it already holds:
              "claims":{"personal_administrative_number":"19700101-1234"}}}
 ```
 
-An issuance without a status list entry is refused: a record a revocation
-backend cannot act on is the one shape this event exists to prevent.
+An issuance without a resolvable status list entry is refused - no entry,
+a relative URI, or one without an http/https host. A record a revocation
+backend cannot act on is the one shape this event exists to prevent, and
+the record is signed and permanent, so the check belongs before it is
+built rather than when someone tries to revoke.
 
 **These records are signed and hash-chained, so a claim value written
 here cannot be redacted afterwards** - removing it breaks the chain that

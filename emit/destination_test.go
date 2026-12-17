@@ -1119,3 +1119,45 @@ func TestCredentialIssuedReachesTheSink(t *testing.T) {
 		t.Errorf("credential id did not survive: %s", raw)
 	}
 }
+
+// TestExactNumbersSurviveSigningAndParsing closes the loop the writer
+// fix alone leaves open: a consumer reads records back through
+// set.Parse, and a plain decode there would hand it a different id than
+// the signature covers.
+func TestExactNumbersSurviveSigningAndParsing(t *testing.T) {
+	e, key := sinkTestSigner(t)
+	var buf bytes.Buffer
+	WithSink(newWriterSink(&buf, false))(e)
+
+	const exact = int64(9007199254740993)
+	err := e.EmitCredentialIssued("subject-1", set.CredentialIssued{
+		Status: &set.CredentialStatus{
+			StatusList: set.StatusListEntry{URI: "https://status.siros.org/lists/3", Index: 7},
+		},
+	}, map[string]any{"id": exact}, set.ClaimPolicy{})
+	if err != nil {
+		t.Fatalf("emit: %v", err)
+	}
+
+	jws, ok := ExtractJWS([]byte(strings.TrimSpace(buf.String())))
+	if !ok {
+		t.Fatal("no JWS on the wire")
+	}
+	rec, err := set.Parse(jws, &key.PublicKey)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+
+	data := rec.Events[set.EventCredentialIssued]
+	identity, _ := data["identity"].(map[string]any)
+	claims, _ := identity["claims"].(map[string]any)
+	got := claims["id"]
+
+	num, ok := got.(json.Number)
+	if !ok {
+		t.Fatalf("a consumer got %T (%v), not an exact number", got, got)
+	}
+	if num.String() != "9007199254740993" {
+		t.Errorf("the id came back as %s, not %d", num.String(), exact)
+	}
+}

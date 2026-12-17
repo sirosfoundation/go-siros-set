@@ -335,3 +335,133 @@ func TestLargeIntegerClaimsSurviveIntoTheRecord(t *testing.T) {
 		t.Errorf("the exact id must reach the record: %s", encoded)
 	}
 }
+
+// TestStatusListURIMustBeResolvable: a signed, permanent record whose
+// revocation handle does not resolve is useless for the one job this
+// event exists to make possible.
+func TestStatusListURIMustBeResolvable(t *testing.T) {
+	for name, uri := range map[string]string{
+		"not a uri":     "not a uri",
+		"relative path": "/statuslists/3",
+		"scheme only":   "https://",
+		"no host":       "https:///statuslists/3",
+		"wrong scheme":  "file:///tmp/list",
+		"empty":         "",
+	} {
+		c := CredentialIssued{Status: &CredentialStatus{
+			StatusList: StatusListEntry{URI: uri, Index: 4},
+		}}
+		if _, err := NewCredentialIssued(c, nil, ClaimPolicy{}); err == nil {
+			t.Errorf("%s (%q): must be refused", name, uri)
+		}
+	}
+	for _, uri := range []string{
+		"https://status.siros.org/lists/3",
+		"http://localhost:8080/lists/3",
+		"https://status.siros.org/lists/3?v=2",
+	} {
+		c := CredentialIssued{Status: &CredentialStatus{
+			StatusList: StatusListEntry{URI: uri, Index: 4},
+		}}
+		if _, err := NewCredentialIssued(c, nil, ClaimPolicy{}); err != nil {
+			t.Errorf("%q should be accepted: %v", uri, err)
+		}
+	}
+}
+
+// TestNegativeZeroHashesAsZero: "-0" and "0" are the same integer but
+// different text, and a consumer reconstructing the claim as an integer
+// would never match a digest taken over the spelling it arrived in.
+func TestNegativeZeroHashesAsZero(t *testing.T) {
+	policy := ClaimPolicy{Hash: true, Salt: "s"}
+	negZero, err := policy.Apply(map[string]any{"n": json.Number("-0")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero, err := policy.Apply(map[string]any{"n": 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if negZero["n"] != zero["n"] {
+		t.Error(`json.Number("-0") must hash as the integer 0`)
+	}
+
+	// And the sign still matters where it means something.
+	negOne, _ := policy.Apply(map[string]any{"n": -1})
+	one, _ := policy.Apply(map[string]any{"n": 1})
+	if negOne["n"] == one["n"] {
+		t.Error("-1 and 1 must not hash alike")
+	}
+}
+
+// TestCanonicalFormCoversEveryJSONShape pins the bytes the digest is
+// taken over. These are the digest's contract: a consumer reconstructing
+// a claim has to reach the same bytes from its own copy, so the shapes
+// are spelled out rather than left to whatever the encoder does today.
+func TestCanonicalFormCoversEveryJSONShape(t *testing.T) {
+	for name, tc := range map[string]struct {
+		in   any
+		want string
+	}{
+		"null":          {nil, "null"},
+		"true":          {true, "true"},
+		"false":         {false, "false"},
+		"string":        {"Ada", `"Ada"`},
+		"string escape": {"a\"b\n", `"a\"b\n"`},
+		"unicode":       {"Löwe", `"Löwe"`},
+		"integer":       {42, "42"},
+		"negative":      {-42, "-42"},
+		"negative zero": {json.Number("-0"), "0"},
+		"big uint":      {uint64(18446744073709551615), "18446744073709551615"},
+		"empty array":   {[]any{}, "[]"},
+		"array":         {[]any{1, "a", true, nil}, `[1,"a",true,null]`},
+		"empty object":  {map[string]any{}, "{}"},
+		"sorted keys":   {map[string]any{"b": 1, "a": 2}, `{"a":2,"b":1}`},
+		"nested": {
+			map[string]any{"z": []any{map[string]any{"y": 1, "x": 2}}},
+			`{"z":[{"x":2,"y":1}]}`,
+		},
+	} {
+		got, err := canonicalJSON(tc.in)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if string(got) != tc.want {
+			t.Errorf("%s: canonical form = %s, want %s", name, got, tc.want)
+		}
+	}
+}
+
+// TestCanonicalFormRefusesWhatItCannotRender: a value that cannot be
+// turned into JSON at all must surface as an error, not a digest over
+// something else.
+func TestCanonicalFormRefusesWhatItCannotRender(t *testing.T) {
+	if _, err := canonicalJSON(make(chan int)); err == nil {
+		t.Error("a channel has no JSON form and must be refused")
+	}
+	if _, err := canonicalJSON(map[string]any{"f": func() {}}); err == nil {
+		t.Error("a func has no JSON form and must be refused")
+	}
+	policy := ClaimPolicy{Hash: true}
+	if _, err := policy.Apply(map[string]any{"bad": make(chan int)}); err == nil {
+		t.Error("the policy must surface the failure rather than skip the claim")
+	}
+}
+
+// TestArraysAndObjectsHashStably: order inside an array is meaningful and
+// must be kept; order of object keys is not and must not be.
+func TestArraysAndObjectsHashStably(t *testing.T) {
+	policy := ClaimPolicy{Hash: true, Salt: "s"}
+	a, _ := policy.Apply(map[string]any{"v": []any{"x", "y"}})
+	b, _ := policy.Apply(map[string]any{"v": []any{"y", "x"}})
+	if a["v"] == b["v"] {
+		t.Error("array order is meaningful and must change the digest")
+	}
+
+	c, _ := policy.Apply(map[string]any{"v": map[string]any{"p": 1, "q": 2}})
+	d, _ := policy.Apply(map[string]any{"v": map[string]any{"q": 2, "p": 1}})
+	if c["v"] != d["v"] {
+		t.Error("object key order is not meaningful and must not change the digest")
+	}
+}
