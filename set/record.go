@@ -186,6 +186,13 @@ func Parse(compact string, key crypto.PublicKey) (*Record, error) {
 	if err := dec.Decode(&rec); err != nil {
 		return nil, fmt.Errorf("set: unmarshal payload: %w", err)
 	}
+	// Decode reads one value and stops, where json.Unmarshal refuses a
+	// payload with anything after it. Keep refusing: a payload holding
+	// two claims objects is one a reader could disagree with another
+	// reader about, and both would hold a valid signature over it.
+	if dec.More() {
+		return nil, fmt.Errorf("set: payload has trailing data after the claims object")
+	}
 
 	return &rec, nil
 }
