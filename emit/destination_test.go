@@ -1,9 +1,11 @@
 package emit
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -1034,5 +1036,86 @@ func TestNewFileIsDurablyCreated(t *testing.T) {
 	// A failure must be reported, not ignored.
 	if err := syncParentDir(filepath.Join(dir, "nope", "x.log")); err == nil {
 		t.Error("an unopenable parent directory must be reported")
+	}
+}
+
+// TestCredentialIssuedReachesTheSink is the end-to-end shape a revocation
+// consumer reads: the record must carry the status list entry and the
+// matched identity through signing, the chain and the wire line.
+func TestCredentialIssuedReachesTheSink(t *testing.T) {
+	e, _ := sinkTestSigner(t)
+	var buf bytes.Buffer
+	WithSink(newWriterSink(&buf, false))(e)
+
+	err := e.EmitCredentialIssued("subject-42", set.CredentialIssued{
+		CredentialID: "urn:uuid:9f1",
+		Type:         "urn:eudi:pid:1",
+		Format:       "dc+sd-jwt",
+		Status: &set.CredentialStatus{
+			StatusList: set.StatusListEntry{URI: "https://status.siros.org/lists/3", Index: 412},
+		},
+		Identity: &set.MatchedIdentity{
+			Source:    "se.skatteverket.navet",
+			MatchedOn: []string{"personal_administrative_number"},
+		},
+	}, map[string]any{"personal_administrative_number": "19700101-1234"}, set.ClaimPolicy{})
+	if err != nil {
+		t.Fatalf("emit: %v", err)
+	}
+
+	line := strings.TrimSpace(buf.String())
+	jws, ok := ExtractJWS([]byte(line))
+	if !ok {
+		t.Fatalf("the checkpointer must be able to read this line: %q", line)
+	}
+
+	// Decode the signed payload the way a consumer would.
+	parts := strings.Split(jws, ".")
+	if len(parts) != 3 {
+		t.Fatalf("not a compact JWS: %q", jws)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatalf("payload: %v", err)
+	}
+	var payload struct {
+		Subject string `json:"sub"`
+		Events  map[string]struct {
+			CredentialID string `json:"credential_id"`
+			Status       struct {
+				StatusList struct {
+					URI string `json:"uri"`
+					Idx int    `json:"idx"`
+				} `json:"status_list"`
+			} `json:"status"`
+			Identity struct {
+				Source    string         `json:"source"`
+				MatchedOn []string       `json:"matched_on"`
+				Claims    map[string]any `json:"claims"`
+			} `json:"identity"`
+		} `json:"events"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+
+	ev, found := payload.Events[string(set.EventCredentialIssued)]
+	if !found {
+		t.Fatalf("no credential:issued event in %s", raw)
+	}
+	if ev.Status.StatusList.URI != "https://status.siros.org/lists/3" || ev.Status.StatusList.Idx != 412 {
+		t.Errorf("a consumer cannot revoke without the status entry: %s", raw)
+	}
+	if ev.Identity.Claims["personal_administrative_number"] != "19700101-1234" {
+		t.Errorf("the matched identity did not survive: %s", raw)
+	}
+	if ev.Identity.Source != "se.skatteverket.navet" {
+		t.Errorf("the source did not survive: %s", raw)
+	}
+	if payload.Subject != "subject-42" {
+		t.Errorf("subject = %q, want subject-42", payload.Subject)
+	}
+	if ev.CredentialID != "urn:uuid:9f1" {
+		t.Errorf("credential id did not survive: %s", raw)
 	}
 }

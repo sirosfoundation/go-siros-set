@@ -127,6 +127,63 @@ still readable.
 their operational logs. It cannot report delivery failures, because
 slog's methods return none — prefer a sink where tamper evidence matters.
 
+### Credential issuance, for a revocation consumer
+
+Most records say what happened and name the identifiers involved.
+`credential:issued` is deliberately different: a consumer is expected to
+drive a revocation backend from it, which needs the credential's status
+list entry and the identity the issuer matched.
+
+```go
+err := e.EmitCredentialIssued(subjectID, set.CredentialIssued{
+    CredentialID: credID,
+    Type:         "urn:eudi:pid:1",
+    Format:       "dc+sd-jwt",
+    Status: &set.CredentialStatus{
+        StatusList: set.StatusListEntry{URI: statusListURI, Index: idx},
+    },
+    Identity: &set.MatchedIdentity{
+        Source:    "se.skatteverket.navet",
+        MatchedOn: []string{"personal_administrative_number"},
+    },
+}, matchedClaims, cfg.Audit.ClaimPolicy)
+```
+
+The `status` object is the credential's own status claim, field names and
+all, so a consumer joins on the value it already holds:
+
+```json
+{"credential_id":"urn:uuid:9f1","type":"urn:eudi:pid:1","format":"dc+sd-jwt",
+ "status":{"status_list":{"uri":"https://status.siros.org/lists/3","idx":412}},
+ "identity":{"source":"se.skatteverket.navet",
+             "matched_on":["personal_administrative_number"],
+             "claims":{"personal_administrative_number":"19700101-1234"}}}
+```
+
+An issuance without a status list entry is refused: a record a revocation
+backend cannot act on is the one shape this event exists to prevent.
+
+**These records are signed and hash-chained, so a claim value written
+here cannot be redacted afterwards** - removing it breaks the chain that
+proves nothing was removed. `set.ClaimPolicy` is how a deployment decides
+what they hold:
+
+```go
+set.ClaimPolicy{
+    Include: []string{"personal_administrative_number"}, // allowlist; empty = all
+    Hash:    true,                                       // record digests, not values
+    Salt:    cfg.Audit.ClaimSalt,                        // keep digests unguessable
+}
+```
+
+Hashing keeps the record useful for the job it exists to do: the same
+identity hashes to the same digest, so a backend can still match a
+subject it already knows without the log holding the value in the clear.
+Salt it - a personal number is a small search space, and an unsalted
+digest of one is barely a secret. Records built this way carry
+`"claims_hashed": true`, so a consumer never mistakes a digest for a
+value.
+
 ### Checkpointing (aggregator side)
 
 ```bash
