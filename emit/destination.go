@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -104,7 +105,14 @@ func Open(dest string) (Sink, error) {
 	}
 }
 
-// parseFsync reads ?fsync=always or ?fsync=interval:30s.
+// parseFsync reads ?fsync=always, ?fsync=interval:30 or ?fsync=interval:30s.
+//
+// Bare seconds is the portable spelling: the Rust siros-set crate parses
+// this value with secs.parse::<u64>() and rejects a unit suffix. Go also
+// accepts a Go duration here, which is the more readable form, but a
+// configuration meant to work against both implementations should use
+// the integer. Until the Rust parser takes durations too, "the same
+// grammar" means the integer form.
 func parseFsync(q url.Values) (FsyncPolicy, error) {
 	raw := q.Get("fsync")
 	switch {
@@ -112,9 +120,18 @@ func parseFsync(q url.Values) (FsyncPolicy, error) {
 		// Defaulting to always, not to speed. See FsyncPolicy.Every.
 		return FsyncPolicy{Every: true}, nil
 	case strings.HasPrefix(raw, "interval:"):
-		d, err := time.ParseDuration(strings.TrimPrefix(raw, "interval:"))
-		if err != nil {
-			return FsyncPolicy{}, fmt.Errorf("emit: fsync interval %q is not a duration: %w", raw, err)
+		spec := strings.TrimPrefix(raw, "interval:")
+
+		var d time.Duration
+		if secs, err := strconv.ParseUint(spec, 10, 32); err == nil {
+			d = time.Duration(secs) * time.Second
+		} else {
+			parsed, derr := time.ParseDuration(spec)
+			if derr != nil {
+				return FsyncPolicy{}, fmt.Errorf(
+					"emit: fsync interval %q is neither a whole number of seconds nor a duration: %w", raw, derr)
+			}
+			d = parsed
 		}
 		if d <= 0 {
 			return FsyncPolicy{}, fmt.Errorf("emit: fsync interval %q must be positive", raw)
@@ -122,7 +139,7 @@ func parseFsync(q url.Values) (FsyncPolicy, error) {
 		return FsyncPolicy{Interval: d}, nil
 	default:
 		return FsyncPolicy{}, fmt.Errorf(
-			"emit: fsync=%q is not \"always\" or \"interval:<duration>\"", raw)
+			"emit: fsync=%q is not \"always\" or \"interval:<seconds>\"", raw)
 	}
 }
 
@@ -143,12 +160,21 @@ func openFile(u *url.URL) (Sink, error) {
 		return nil, err
 	}
 
+	// A process killed mid-write leaves a partial line. Appending to it
+	// splices the next record onto the fragment, which is the corruption
+	// writeLocked refuses to cause within one run - the same check has to
+	// survive a restart, or a crash quietly launders it.
+	if err := checkIntactTail(path); err != nil {
+		return nil, err
+	}
+
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("emit: cannot open audit destination %s: %w", path, err)
 	}
 
 	s := &fileSink{writerSink: writerSink{w: f}, file: f, policy: policy}
+	s.syncFn = f.Sync
 	if policy.Interval > 0 {
 		s.ticker = time.NewTicker(policy.Interval)
 		s.stop = make(chan struct{})
@@ -156,6 +182,39 @@ func openFile(u *url.URL) (Sink, error) {
 		go s.syncLoop()
 	}
 	return s, nil
+}
+
+// checkIntactTail refuses a destination whose last line is unterminated.
+// An empty or absent file is fine: both start at a line boundary.
+func checkIntactTail(path string) error {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("emit: cannot inspect audit destination %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("emit: cannot stat audit destination %s: %w", path, err)
+	}
+	if info.Size() == 0 {
+		return nil
+	}
+
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], info.Size()-1); err != nil {
+		return fmt.Errorf("emit: cannot read the tail of audit destination %s: %w", path, err)
+	}
+	if last[0] != '\n' {
+		return fmt.Errorf(
+			"emit: audit destination %s ends mid-line, so a previous run was interrupted while writing a record; "+
+				"appending would splice the next record onto that fragment. Complete or remove the partial last "+
+				"line (after archiving it) before starting", path)
+	}
+	return nil
 }
 
 func openUnix(u *url.URL) (Sink, error) {
@@ -171,8 +230,15 @@ func openUnix(u *url.URL) (Sink, error) {
 	if err != nil {
 		return nil, fmt.Errorf("emit: cannot connect to audit socket %s: %w", path, err)
 	}
-	return &unixSink{writerSink: writerSink{w: conn}, conn: conn}, nil
+	return &unixSink{writerSink: writerSink{w: conn}, conn: conn, timeout: unixWriteTimeout}, nil
 }
+
+// unixWriteTimeout bounds a single record write. A collector that stays
+// connected but stops reading fills its socket buffer, and an unbounded
+// write would then block forever holding the emitter's lock - so neither
+// a fail-open nor a fail-closed caller could react, and Close would hang
+// behind it too.
+const unixWriteTimeout = 5 * time.Second
 
 func openHTTPS(dest string, u *url.URL) (Sink, error) {
 	// https:///audit parses fine and has no host. Caught here, because
@@ -189,7 +255,19 @@ func openHTTPS(dest string, u *url.URL) (Sink, error) {
 		url: dest,
 		// mTLS comes from the service's own TLS config via the default
 		// transport; this sink does not invent its own trust decisions.
-		client: &http.Client{Timeout: 10 * time.Second},
+		client: &http.Client{
+			Timeout: 10 * time.Second,
+			// Refusing http:// at startup means nothing if a redirect
+			// can take the payload there anyway: a 307/308 would resend
+			// the record in plaintext, and a 301/302/303 would turn the
+			// POST into a GET, so the record is never delivered while a
+			// final 200 reports success.
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return fmt.Errorf(
+					"emit: collector %s redirected to %s; audit records are not followed across redirects",
+					via[0].URL, req.URL)
+			},
+		},
 	}, nil
 }
 
@@ -271,15 +349,21 @@ type fileSink struct {
 	file   *os.File
 	policy FsyncPolicy
 
+	// syncFn is the durability call. It is a field so a test can fail
+	// the fsync without also breaking the write that precedes it; those
+	// are different paths and only one of them is under test here.
+	syncFn func() error
+
 	ticker *time.Ticker
 	stop   chan struct{}
 	wg     sync.WaitGroup
 
 	dirtyMu sync.Mutex
 	dirty   bool
-	// syncErr is the last fsync failure, kept until someone is told. A
-	// durability policy that has stopped working must not keep reporting
-	// records as delivered.
+	// syncErr is the fsync failure that ended this sink. It is terminal,
+	// not advisory: the line it failed to flush is already in the file,
+	// so accepting another record would put two records at the same
+	// chain position if the first becomes durable later.
 	syncErr error
 }
 
@@ -287,10 +371,8 @@ func (s *fileSink) WriteRecord(line []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// A sync that failed since the last record is reported before this
-	// one is accepted: the records it covered are not on the disk, and
-	// saying so late is better than not saying so.
-	if err := s.takeSyncErr(); err != nil {
+	// A background sync that failed has already ended this sink.
+	if err := s.pendingSyncErr(); err != nil {
 		return err
 	}
 
@@ -298,8 +380,12 @@ func (s *fileSink) WriteRecord(line []byte) error {
 		return err
 	}
 	if s.policy.Every {
-		if err := s.file.Sync(); err != nil {
-			return fmt.Errorf("emit: fsync: %w", err)
+		if err := s.sync(); err != nil {
+			// The line is in the file but not on the disk. Taking
+			// another record at the next chain position would leave two
+			// records claiming one position if this one survives after
+			// all, so the sink stops instead.
+			return s.failSync(err)
 		}
 		return nil
 	}
@@ -310,16 +396,33 @@ func (s *fileSink) WriteRecord(line []byte) error {
 	return nil
 }
 
-// takeSyncErr returns and clears the pending background sync failure.
-func (s *fileSink) takeSyncErr() error {
+// sync performs the durability call for this sink.
+func (s *fileSink) sync() error {
+	if s.syncFn != nil {
+		return s.syncFn()
+	}
+	return s.file.Sync()
+}
+
+// pendingSyncErr reports the failure that ended this sink, if any.
+func (s *fileSink) pendingSyncErr() error {
 	s.dirtyMu.Lock()
 	defer s.dirtyMu.Unlock()
-	err := s.syncErr
-	s.syncErr = nil
-	if err != nil {
-		return fmt.Errorf("emit: a previous fsync failed, so earlier records may not be on disk: %w", err)
+	if s.syncErr == nil {
+		return nil
 	}
-	return nil
+	return fmt.Errorf(
+		"emit: an fsync failed, so records already written may not be on disk: %w; refusing further records", s.syncErr)
+}
+
+// failSync marks the sink terminally failed and returns the error.
+func (s *fileSink) failSync(err error) error {
+	s.dirtyMu.Lock()
+	if s.syncErr == nil {
+		s.syncErr = err
+	}
+	s.dirtyMu.Unlock()
+	return s.pendingSyncErr()
 }
 
 func (s *fileSink) syncLoop() {
@@ -335,25 +438,31 @@ func (s *fileSink) syncLoop() {
 }
 
 func (s *fileSink) syncIfDirty() {
+	// s.mu is held across the sync and the flag update together. Dropping
+	// it in between would let a WriteRecord land after the Sync and set
+	// dirty, and clearing the flag afterwards would then mark that
+	// unsynced record clean and skip every fsync until the next write.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	s.dirtyMu.Lock()
-	dirty := s.dirty
+	dirty, failed := s.dirty, s.syncErr != nil
 	s.dirtyMu.Unlock()
-	if !dirty {
+	if !dirty || failed {
 		return
 	}
 
-	s.mu.Lock()
-	err := s.file.Sync()
-	s.mu.Unlock()
+	err := s.sync()
 
 	s.dirtyMu.Lock()
 	defer s.dirtyMu.Unlock()
 	if err != nil {
-		// Still dirty, and now remembered: the next write or Close says
-		// so. Clearing the flag here would report these records as
-		// durable when the policy that was meant to make them durable
-		// had already stopped working.
-		s.syncErr = err
+		// Terminal: the records this sync covered are in the file but
+		// not on the disk, and the next record would be written at a
+		// chain position that may already be taken.
+		if s.syncErr == nil {
+			s.syncErr = err
+		}
 		return
 	}
 	s.dirty = false
@@ -370,12 +479,11 @@ func (s *fileSink) Close() error {
 	// Sync before close either way: an interval policy with records still
 	// in the page cache at shutdown would lose exactly the records a
 	// shutdown audit most wants.
-	finalSync := s.file.Sync()
+	finalSync := s.sync()
 	closeErr := s.file.Close()
 
 	s.dirtyMu.Lock()
 	pending := s.syncErr
-	s.syncErr = nil
 	s.dirtyMu.Unlock()
 
 	return errors.Join(pending, finalSync, closeErr)
@@ -384,7 +492,22 @@ func (s *fileSink) Close() error {
 // unixSink writes to a local collector socket.
 type unixSink struct {
 	writerSink
-	conn net.Conn
+	conn    net.Conn
+	timeout time.Duration
+}
+
+func (s *unixSink) WriteRecord(line []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.timeout > 0 {
+		if err := s.conn.SetWriteDeadline(time.Now().Add(s.timeout)); err != nil {
+			return fmt.Errorf("emit: cannot set a write deadline on the audit socket: %w", err)
+		}
+	}
+	// A deadline that expires part-way through a line poisons the sink
+	// via writeLocked, which is right: the collector has half a record.
+	return s.writeLocked(line)
 }
 
 func (s *unixSink) Close() error {
@@ -397,23 +520,55 @@ func (s *unixSink) Close() error {
 type httpSink struct {
 	url    string
 	client *http.Client
+
+	mu       sync.Mutex
+	poisoned error
 }
 
 func (s *httpSink) WriteRecord(line []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.poisoned != nil {
+		return s.poisoned
+	}
+
 	// application/json, not application/secevent+jwt: the body is the
 	// JSON envelope carrying the compact JWS in its "jws" field, not a
 	// bare SET token. A collector routing on content type would reject
 	// or misparse the envelope under the token's media type.
 	resp, err := s.client.Post(s.url, "application/json", bytes.NewReader(line))
 	if err != nil {
-		return fmt.Errorf("emit: post to %s: %w", s.url, err)
+		// The request may have been received and stored before the
+		// connection broke. The emitter will not advance its chain, so
+		// the next record would carry the same prev and bseq as this
+		// one - and if the collector did store this one, the chain now
+		// forks at that position. Unknown is not the same as failed.
+		return s.poison(fmt.Errorf("emit: post to %s: %w", s.url, err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return fmt.Errorf("emit: collector %s answered %s", s.url, resp.Status)
+	switch {
+	case resp.StatusCode >= 200 && resp.StatusCode <= 299:
+		return nil
+	case resp.StatusCode >= 400 && resp.StatusCode <= 499:
+		// An explicit refusal: the collector decided not to take this
+		// record, so the chain position is still free and the sink
+		// stays usable.
+		return fmt.Errorf("emit: collector %s refused the record: %s", s.url, resp.Status)
+	default:
+		// 5xx and anything else: the collector may have stored the
+		// record before failing to say so.
+		return s.poison(fmt.Errorf("emit: collector %s answered %s", s.url, resp.Status))
 	}
-	return nil
+}
+
+// poison records that this sink can no longer be used without risking a
+// second record at a chain position that may already be taken.
+func (s *httpSink) poison(cause error) error {
+	s.poisoned = fmt.Errorf(
+		"%w; refusing further records because this one's fate is unknown and the next would reuse its chain position", cause)
+	return s.poisoned
 }
 
 func (s *httpSink) Close() error {

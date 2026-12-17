@@ -75,7 +75,7 @@ by every SIROS service in both the Go and Rust implementations:
 [audit]
 destination = "stderr"                     # default
 # "stdout"
-# "file:///var/lib/siros/audit/set.log"    # + ?fsync=always (default) | ?fsync=interval:30s
+# "file:///var/lib/siros/audit/set.log"    # + ?fsync=always (default) | ?fsync=interval:30
 # "unix:///run/siros-audit/set.sock"
 # "https://collector.siros.org/audit"
 fail_closed = false
@@ -102,6 +102,19 @@ if err := e.Emit(set.EventCredentialIssued, data); err != nil && e.FailClosed() 
     return fmt.Errorf("refusing to issue what cannot be audited: %w", err)
 }
 ```
+
+The fsync interval is a whole number of seconds, which is the spelling
+the Rust `siros-set` crate parses. Go also accepts a Go duration
+(`interval:30s`, `interval:2m`), but configuration meant to work against
+both implementations should use the integer.
+
+Delivery stops at the first record whose fate is unknown. A partial
+write, a failed fsync after the line was appended, or a collector that
+never answered all leave a chain position that may or may not be taken,
+and a second record written there forks the chain - which is exactly the
+damage tamper evidence exists to detect. The sink refuses further
+records instead, so the failure reaches the operator while the stream is
+still readable.
 
 `emit.WithLogger` remains for services that want records inline with
 their operational logs. It cannot report delivery failures, because

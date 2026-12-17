@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -592,9 +593,10 @@ func TestHTTPSSinkSendsJSON(t *testing.T) {
 	}
 }
 
-// TestIntervalSyncFailureIsReported: a durability policy that has stopped
-// working must not keep reporting records as delivered.
-func TestIntervalSyncFailureIsReported(t *testing.T) {
+// TestSyncFailureIsTerminal: the line is already in the file, so taking
+// another record would put two records at one chain position if the
+// first becomes durable after all.
+func TestSyncFailureIsTerminal(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.log")
 	s, err := Open("file://" + path + "?fsync=interval:1h")
 	if err != nil {
@@ -613,17 +615,48 @@ func TestIntervalSyncFailureIsReported(t *testing.T) {
 
 	err = fs.WriteRecord([]byte(`{"a":2}`))
 	if err == nil {
-		t.Fatal("the next record must carry news of the failed sync")
+		t.Fatal("a failed sync must surface on the next record")
 	}
 	if !strings.Contains(err.Error(), "may not be on disk") {
 		t.Errorf("the error should say what is at risk: %s", err)
 	}
 
-	// Reported once, then cleared, so the stream can continue.
-	if err := fs.WriteRecord([]byte(`{"a":3}`)); err != nil {
-		t.Errorf("after reporting, writing should resume: %v", err)
+	// Terminal, not advisory: it must not clear itself.
+	if err := fs.WriteRecord([]byte(`{"a":3}`)); err == nil {
+		t.Fatal("the sink must stay failed rather than resume at a chain position that may be taken")
 	}
-	_ = fs.Close()
+	if cerr := fs.Close(); cerr == nil {
+		t.Error("Close must also report the failure")
+	}
+}
+
+// TestEveryFsyncFailureIsTerminal covers the same rule on the default
+// durability policy, where the sync happens inside WriteRecord.
+func TestEveryFsyncFailureIsTerminal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	s, err := Open("file://" + path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	fs := s.(*fileSink)
+
+	// Fail only the fsync. The write must still succeed, or the test
+	// would pass on the write error and never reach the path under test.
+	fs.syncFn = func() error { return errors.New("no space left on device") }
+
+	if err := fs.WriteRecord([]byte(`{"a":1}`)); err == nil {
+		t.Fatal("a failed fsync must surface")
+	}
+	// The line did land in the file, which is the whole problem.
+	if got, _ := os.ReadFile(path); !strings.Contains(string(got), `{"a":1}`) {
+		t.Fatalf("the record should be in the file: %q", got)
+	}
+	if err := fs.WriteRecord([]byte(`{"a":2}`)); err == nil {
+		t.Fatal("the sink must be terminal after a failed fsync")
+	}
+	if got, _ := os.ReadFile(path); strings.Contains(string(got), `{"a":2}`) {
+		t.Error("a record was written at a chain position that may already be taken")
+	}
 }
 
 // TestSyncFailureKeepsTheFileDirty: syncIfDirty must not clear the flag
@@ -652,5 +685,215 @@ func TestSyncFailureKeepsTheFileDirty(t *testing.T) {
 	}
 	if serr == nil {
 		t.Error("a failed sync must be remembered")
+	}
+}
+
+// TestTornTailIsRefused: a crash mid-write leaves an unterminated line.
+// Appending to it splices the next record onto the fragment - the same
+// corruption writeLocked refuses within a run, which a restart must not
+// launder.
+func TestTornTailIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	torn := filepath.Join(dir, "torn.log")
+	if err := os.WriteFile(torn, []byte(`{"type":"secevent","jw`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := Open("file://" + torn); err == nil {
+		_ = s.Close()
+		t.Fatal("a destination ending mid-line must be refused")
+	} else if !strings.Contains(err.Error(), "mid-line") {
+		t.Errorf("the error should say why: %s", err)
+	}
+
+	// A clean tail, an empty file and a missing file all start at a line
+	// boundary and must be accepted.
+	for name, data := range map[string]string{
+		"clean.log": "{\"a\":1}\n",
+		"empty.log": "",
+	} {
+		pth := filepath.Join(dir, name)
+		if err := os.WriteFile(pth, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := Open("file://" + pth)
+		if err != nil {
+			t.Errorf("Open(%s) should be accepted: %v", name, err)
+			continue
+		}
+		_ = s.Close()
+	}
+	s, err := Open("file://" + filepath.Join(dir, "absent.log"))
+	if err != nil {
+		t.Errorf("a missing file should be created, not refused: %v", err)
+	} else {
+		_ = s.Close()
+	}
+}
+
+// TestHTTPSRefusesRedirects: refusing http:// at startup means nothing
+// if a redirect can carry the payload there anyway.
+func TestHTTPSRefusesRedirects(t *testing.T) {
+	var reached bool
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer plain.Close()
+
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL, http.StatusTemporaryRedirect)
+	}))
+	defer redir.Close()
+
+	s, err := Open("https://collector.example.org/audit")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	hs := s.(*httpSink)
+	hs.url = redir.URL
+	hs.client.Transport = redir.Client().Transport
+
+	err = hs.WriteRecord([]byte(`{"type":"secevent","jws":"x"}`))
+	if err == nil {
+		t.Fatal("a redirected record must be reported as a failure")
+	}
+	if reached {
+		t.Error("the record was forwarded to the redirect target")
+	}
+}
+
+// TestHTTPUncertainDeliveryIsTerminal: a collector can store the record
+// and then fail to say so. Unknown is not the same as failed, and the
+// next record would reuse this one's chain position.
+func TestHTTPUncertainDeliveryIsTerminal(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	s := &httpSink{url: srv.URL, client: srv.Client()}
+	if err := s.WriteRecord([]byte(`{"a":1}`)); err == nil {
+		t.Fatal("a 5xx must surface")
+	}
+	if err := s.WriteRecord([]byte(`{"a":2}`)); err == nil {
+		t.Fatal("the sink must be terminal after an uncertain delivery")
+	}
+	if hits != 1 {
+		t.Errorf("the second record must not be sent; server saw %d", hits)
+	}
+}
+
+// TestHTTPRefusalIsNotTerminal: a 4xx is the collector deciding not to
+// take the record, so the chain position is still free.
+func TestHTTPRefusalIsNotTerminal(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if hits == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	s := &httpSink{url: srv.URL, client: srv.Client()}
+	if err := s.WriteRecord([]byte(`{"a":1}`)); err == nil {
+		t.Fatal("a 4xx must surface")
+	}
+	if err := s.WriteRecord([]byte(`{"a":2}`)); err != nil {
+		t.Fatalf("an explicit refusal must not end the sink: %v", err)
+	}
+}
+
+// TestUnixWriteDeadline: a collector that stays connected but stops
+// reading must not block the emitter for ever.
+func TestUnixWriteDeadline(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "a.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Skipf("unix sockets unavailable: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	// Accept and never read.
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, aerr := ln.Accept()
+		if aerr == nil {
+			accepted <- c
+		}
+	}()
+
+	s, err := Open("unix://" + sock)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	us := s.(*unixSink)
+	us.timeout = 100 * time.Millisecond
+
+	// Fill the socket buffer; one of these writes must time out rather
+	// than block for ever.
+	big := make([]byte, 1<<16)
+	for i := range big {
+		big[i] = 'x'
+	}
+	done := make(chan error, 1)
+	go func() {
+		var werr error
+		for i := 0; i < 200; i++ {
+			if werr = us.WriteRecord(big); werr != nil {
+				break
+			}
+		}
+		done <- werr
+	}()
+
+	select {
+	case werr := <-done:
+		if werr == nil {
+			t.Fatal("expected a write to fail once the buffer filled")
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("WriteRecord blocked indefinitely on an unread socket")
+	}
+	if c := <-accepted; c != nil {
+		_ = c.Close()
+	}
+}
+
+// TestFsyncIntervalGrammarMatchesRust: the Rust siros-set crate parses
+// this value with secs.parse::<u64>(), so bare seconds is the portable
+// spelling and must work here too.
+func TestFsyncIntervalGrammarMatchesRust(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want time.Duration
+	}{
+		{"interval:30", 30 * time.Second},
+		{"interval:30s", 30 * time.Second},
+		{"interval:2m", 2 * time.Minute},
+	} {
+		q := url.Values{}
+		q.Set("fsync", tc.raw)
+		got, err := parseFsync(q)
+		if err != nil {
+			t.Errorf("parseFsync(%q): %v", tc.raw, err)
+			continue
+		}
+		if got.Interval != tc.want {
+			t.Errorf("parseFsync(%q) = %v, want %v", tc.raw, got.Interval, tc.want)
+		}
+	}
+	for _, bad := range []string{"interval:0", "interval:-5", "interval:abc", "sometimes"} {
+		q := url.Values{}
+		q.Set("fsync", bad)
+		if _, err := parseFsync(q); err == nil {
+			t.Errorf("parseFsync(%q) should be refused", bad)
+		}
 	}
 }
