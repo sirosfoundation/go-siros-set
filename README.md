@@ -59,12 +59,73 @@ e.Emit(set.EventKeySign, map[string]any{"key_id": "k-1234"})
 e.EmitWithSubject(set.EventWKAIssued, "client:alice", map[string]any{"wka_id": "w-1"})
 ```
 
-Output (mixed into normal slog JSON):
+Output (one JSON line per record, on stderr by default):
 
 ```json
 {"time":"...","level":"INFO","msg":"secevent","type":"secevent","jws":"eyJ...","event":"urn:siros:audit:key:sign","iss":"https://r2ps.siros.org","bseq":0}
 {"time":"...","level":"INFO","msg":"secevent","type":"secevent","jws":"eyJ...","event":"urn:siros:audit:wka:issued","iss":"https://r2ps.siros.org","bseq":1,"prev":"a1b2c3..."}
 ```
+
+### Choosing a destination
+
+The destination is configuration, not code, and the same grammar is used
+by every SIROS service in both the Go and Rust implementations:
+
+```toml
+[audit]
+destination = "stderr"                     # default
+# "stdout"
+# "file:///var/lib/siros/audit/set.log"    # + ?fsync=always (default) | ?fsync=interval:30
+# "unix:///run/siros-audit/set.sock"
+# "https://collector.siros.org/audit"
+fail_closed = false
+```
+
+```go
+sink, err := emit.FromConfig(emit.AuditCfg{Destination: cfg.Audit.Destination, FailClosed: cfg.Audit.FailClosed})
+if err != nil {
+    return err // an unusable destination is a boot failure, not a surprise at the first audited operation
+}
+defer sink.Close()
+
+e := emit.New(issuer, signer, emit.WithSink(sink), emit.WithFailClosed(cfg.Audit.FailClosed))
+```
+
+`Emit` returns an error when the record did not reach the destination,
+and the hash chain does **not** advance over it — the next record takes
+its place, so the stream a verifier reads stays continuous. Callers that
+set `fail_closed` should check `e.FailClosed()` and refuse the operation
+they could not audit:
+
+```go
+if err := e.Emit(set.EventCredentialIssued, data); err != nil && e.FailClosed() {
+    return fmt.Errorf("refusing to issue what cannot be audited: %w", err)
+}
+```
+
+A file destination takes an exclusive advisory lock, so one audit file
+has one writer: two processes appending to it would each police only
+their own partial lines. The lock goes with the descriptor, so a crashed
+process frees it and its successor can reopen the file. The destination
+must be a regular file - a device or FIFO silently discards records
+under an interval policy.
+
+The fsync interval is a whole number of seconds, which is the spelling
+the Rust `siros-set` crate parses. Go also accepts a Go duration
+(`interval:30s`, `interval:2m`), but configuration meant to work against
+both implementations should use the integer.
+
+Delivery stops at the first record whose fate is unknown. A partial
+write, a failed fsync after the line was appended, or a collector that
+never answered all leave a chain position that may or may not be taken,
+and a second record written there forks the chain - which is exactly the
+damage tamper evidence exists to detect. The sink refuses further
+records instead, so the failure reaches the operator while the stream is
+still readable.
+
+`emit.WithLogger` remains for services that want records inline with
+their operational logs. It cannot report delivery failures, because
+slog's methods return none — prefer a sink where tamper evidence matters.
 
 ### Checkpointing (aggregator side)
 
