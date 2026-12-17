@@ -91,7 +91,7 @@ func Open(dest string) (Sink, error) {
 	case "unix":
 		return openUnix(u)
 	case "https":
-		return openHTTPS(dest)
+		return openHTTPS(dest, u)
 	case "http":
 		return nil, fmt.Errorf(
 			"emit: destination %q is plaintext http; audit records are signed but not confidential, and their routing is not authenticated - use https", dest)
@@ -174,7 +174,17 @@ func openUnix(u *url.URL) (Sink, error) {
 	return &unixSink{writerSink: writerSink{w: conn}, conn: conn}, nil
 }
 
-func openHTTPS(dest string) (Sink, error) {
+func openHTTPS(dest string, u *url.URL) (Sink, error) {
+	// https:///audit parses fine and has no host. Caught here, because
+	// the point of validating at startup is that nothing reaches the
+	// first audited operation before the destination is known good.
+	if u.Host == "" {
+		return nil, fmt.Errorf("emit: destination %q has no host; use https://collector.example.org/path", dest)
+	}
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("emit: destination %q has a port but no host", dest)
+	}
+
 	return &httpSink{
 		url: dest,
 		// mTLS comes from the service's own TLS config via the default
@@ -189,6 +199,9 @@ type writerSink struct {
 	w  interface{ Write([]byte) (int, error) }
 	// closer is set when closing the underlying writer is ours to do.
 	closer func() error
+	// poisoned is set once a write leaves the destination in a state the
+	// next write would corrupt. See writeLocked.
+	poisoned error
 }
 
 func newWriterSink(w interface{ Write([]byte) (int, error) }, own bool) *writerSink {
@@ -208,6 +221,10 @@ func (s *writerSink) WriteRecord(line []byte) error {
 }
 
 func (s *writerSink) writeLocked(line []byte) error {
+	if s.poisoned != nil {
+		return s.poisoned
+	}
+
 	// One Write for line+newline: two writes can interleave with another
 	// process appending to the same file, splitting a JSON line in half.
 	buf := make([]byte, 0, len(line)+1)
@@ -215,11 +232,25 @@ func (s *writerSink) writeLocked(line []byte) error {
 	buf = append(buf, '\n')
 
 	n, err := s.w.Write(buf)
-	if err != nil {
+	switch {
+	case err != nil && n == 0:
+		// Nothing was written, so the destination is still at a line
+		// boundary and the next record can be appended cleanly.
 		return fmt.Errorf("emit: write: %w", err)
-	}
-	if n != len(buf) {
-		return fmt.Errorf("emit: short write: %d of %d bytes", n, len(buf))
+	case err != nil, n != len(buf):
+		// Part of a line reached the destination. The emitter will not
+		// advance its chain, which is right, but appending the next
+		// record would splice it onto that fragment and produce one
+		// permanently malformed line carrying two records.
+		//
+		// So the sink stops here rather than making it worse. A
+		// corrupted audit stream that ends is auditable; one that
+		// continues past a splice is not, and with fail_closed the
+		// service stops issuing rather than stops recording.
+		s.poisoned = fmt.Errorf(
+			"emit: destination left mid-line after writing %d of %d bytes (%v); refusing further records to avoid splicing them onto the fragment",
+			n, len(buf), err)
+		return s.poisoned
 	}
 	return nil
 }
@@ -246,11 +277,22 @@ type fileSink struct {
 
 	dirtyMu sync.Mutex
 	dirty   bool
+	// syncErr is the last fsync failure, kept until someone is told. A
+	// durability policy that has stopped working must not keep reporting
+	// records as delivered.
+	syncErr error
 }
 
 func (s *fileSink) WriteRecord(line []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	// A sync that failed since the last record is reported before this
+	// one is accepted: the records it covered are not on the disk, and
+	// saying so late is better than not saying so.
+	if err := s.takeSyncErr(); err != nil {
+		return err
+	}
 
 	if err := s.writeLocked(line); err != nil {
 		return err
@@ -265,6 +307,18 @@ func (s *fileSink) WriteRecord(line []byte) error {
 	s.dirtyMu.Lock()
 	s.dirty = true
 	s.dirtyMu.Unlock()
+	return nil
+}
+
+// takeSyncErr returns and clears the pending background sync failure.
+func (s *fileSink) takeSyncErr() error {
+	s.dirtyMu.Lock()
+	defer s.dirtyMu.Unlock()
+	err := s.syncErr
+	s.syncErr = nil
+	if err != nil {
+		return fmt.Errorf("emit: a previous fsync failed, so earlier records may not be on disk: %w", err)
+	}
 	return nil
 }
 
@@ -283,14 +337,26 @@ func (s *fileSink) syncLoop() {
 func (s *fileSink) syncIfDirty() {
 	s.dirtyMu.Lock()
 	dirty := s.dirty
-	s.dirty = false
 	s.dirtyMu.Unlock()
 	if !dirty {
 		return
 	}
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	_ = s.file.Sync()
+	err := s.file.Sync()
+	s.mu.Unlock()
+
+	s.dirtyMu.Lock()
+	defer s.dirtyMu.Unlock()
+	if err != nil {
+		// Still dirty, and now remembered: the next write or Close says
+		// so. Clearing the flag here would report these records as
+		// durable when the policy that was meant to make them durable
+		// had already stopped working.
+		s.syncErr = err
+		return
+	}
+	s.dirty = false
 }
 
 func (s *fileSink) Close() error {
@@ -304,9 +370,15 @@ func (s *fileSink) Close() error {
 	// Sync before close either way: an interval policy with records still
 	// in the page cache at shutdown would lose exactly the records a
 	// shutdown audit most wants.
-	syncErr := s.file.Sync()
+	finalSync := s.file.Sync()
 	closeErr := s.file.Close()
-	return errors.Join(syncErr, closeErr)
+
+	s.dirtyMu.Lock()
+	pending := s.syncErr
+	s.syncErr = nil
+	s.dirtyMu.Unlock()
+
+	return errors.Join(pending, finalSync, closeErr)
 }
 
 // unixSink writes to a local collector socket.
@@ -328,7 +400,11 @@ type httpSink struct {
 }
 
 func (s *httpSink) WriteRecord(line []byte) error {
-	resp, err := s.client.Post(s.url, "application/secevent+jwt", bytes.NewReader(line))
+	// application/json, not application/secevent+jwt: the body is the
+	// JSON envelope carrying the compact JWS in its "jws" field, not a
+	// bare SET token. A collector routing on content type would reject
+	// or misparse the envelope under the token's media type.
+	resp, err := s.client.Post(s.url, "application/json", bytes.NewReader(line))
 	if err != nil {
 		return fmt.Errorf("emit: post to %s: %w", s.url, err)
 	}

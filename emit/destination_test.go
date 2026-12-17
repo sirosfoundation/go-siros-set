@@ -492,19 +492,165 @@ func TestEmitterCloseReleasesTheSink(t *testing.T) {
 	}
 }
 
-// TestShortWriteIsReportedAsFailure: a writer that accepts only part of
-// the line has not stored the record, and must not advance the chain.
-func TestShortWriteIsReportedAsFailure(t *testing.T) {
-	s := &writerSink{w: shortWriter{}}
-	err := s.WriteRecord([]byte(`{"type":"secevent"}`))
+// TestPartialWritePoisonsTheSink is the corruption a short write would
+// otherwise cause.
+//
+// Half a line reaches the destination. The emitter correctly does not
+// advance its chain - but if the sink accepted the next record, it would
+// be appended straight onto that fragment, producing one malformed line
+// carrying two records. A stream that ends is auditable; one spliced
+// mid-record is not.
+func TestPartialWritePoisonsTheSink(t *testing.T) {
+	w := &shortWriter{}
+	s := &writerSink{w: w}
+
+	err := s.WriteRecord([]byte(`{"type":"secevent","jws":"a"}`))
 	if err == nil {
 		t.Fatal("a short write must surface")
 	}
-	if !strings.Contains(err.Error(), "short write") {
-		t.Errorf("the error should say what happened: %s", err)
+	if !strings.Contains(err.Error(), "mid-line") {
+		t.Errorf("the error should say the destination is mid-line: %s", err)
+	}
+
+	// The next record must not be spliced onto the fragment.
+	w.writes = 0
+	if err := s.WriteRecord([]byte(`{"type":"secevent","jws":"b"}`)); err == nil {
+		t.Fatal("a poisoned sink must refuse later records")
+	}
+	if w.writes != 0 {
+		t.Fatal("the sink wrote again after leaving the destination mid-line")
 	}
 }
 
-type shortWriter struct{}
+// TestWriteErrorWithNothingWrittenDoesNotPoison: a destination that
+// refused the whole line is still at a line boundary, so the sink stays
+// usable and a transient refusal does not end the audit stream.
+func TestWriteErrorWithNothingWrittenDoesNotPoison(t *testing.T) {
+	w := &refusingWriter{}
+	s := &writerSink{w: w}
 
-func (shortWriter) Write(p []byte) (int, error) { return len(p) / 2, nil }
+	if err := s.WriteRecord([]byte(`{"a":1}`)); err == nil {
+		t.Fatal("the refusal must surface")
+	}
+	w.fail = false
+	if err := s.WriteRecord([]byte(`{"a":2}`)); err != nil {
+		t.Fatalf("nothing was written, so the sink should still work: %v", err)
+	}
+}
+
+type shortWriter struct{ writes int }
+
+func (w *shortWriter) Write(p []byte) (int, error) {
+	w.writes++
+	return len(p) / 2, nil
+}
+
+type refusingWriter struct {
+	fail  bool
+	lines int
+}
+
+func (w *refusingWriter) Write(p []byte) (int, error) {
+	if !w.fail && w.lines > 0 {
+		return len(p), nil
+	}
+	if w.lines == 0 {
+		w.lines++
+		return 0, errors.New("destination refused")
+	}
+	return len(p), nil
+}
+
+// TestHTTPSRequiresAHost: https:///audit parses, has no host, and would
+// only fail at the first record without this.
+func TestHTTPSRequiresAHost(t *testing.T) {
+	for _, dest := range []string{"https:///audit", "https://", "https://:8443/audit"} {
+		if s, err := Open(dest); err == nil {
+			_ = s.Close()
+			t.Errorf("Open(%q) must be refused at startup", dest)
+		}
+	}
+}
+
+// TestHTTPSSinkSendsJSON pins the media type. The body is the JSON
+// envelope carrying the JWS, not a bare SET token, and a collector
+// routing on content type would misparse it under the token's type.
+func TestHTTPSSinkSendsJSON(t *testing.T) {
+	var gotType string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotType = r.Header.Get("Content-Type")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	s := &httpSink{url: srv.URL, client: srv.Client()}
+	if err := s.WriteRecord([]byte(`{"type":"secevent","jws":"x"}`)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if gotType != "application/json" {
+		t.Errorf("content type = %q, want application/json: the body is the envelope, not a bare JWT", gotType)
+	}
+}
+
+// TestIntervalSyncFailureIsReported: a durability policy that has stopped
+// working must not keep reporting records as delivered.
+func TestIntervalSyncFailureIsReported(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	s, err := Open("file://" + path + "?fsync=interval:1h")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	fs := s.(*fileSink)
+
+	if err := fs.WriteRecord([]byte(`{"a":1}`)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	// Stand in for a disk that cannot sync.
+	fs.dirtyMu.Lock()
+	fs.syncErr = errors.New("no space left on device")
+	fs.dirtyMu.Unlock()
+
+	err = fs.WriteRecord([]byte(`{"a":2}`))
+	if err == nil {
+		t.Fatal("the next record must carry news of the failed sync")
+	}
+	if !strings.Contains(err.Error(), "may not be on disk") {
+		t.Errorf("the error should say what is at risk: %s", err)
+	}
+
+	// Reported once, then cleared, so the stream can continue.
+	if err := fs.WriteRecord([]byte(`{"a":3}`)); err != nil {
+		t.Errorf("after reporting, writing should resume: %v", err)
+	}
+	_ = fs.Close()
+}
+
+// TestSyncFailureKeepsTheFileDirty: syncIfDirty must not clear the flag
+// on a failed sync, or the records it covered are silently abandoned.
+func TestSyncFailureKeepsTheFileDirty(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	s, err := Open("file://" + path + "?fsync=interval:1h")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	fs := s.(*fileSink)
+
+	if err := fs.WriteRecord([]byte(`{"a":1}`)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	// Close the descriptor so Sync fails, then drive the loop body.
+	_ = fs.file.Close()
+	fs.syncIfDirty()
+
+	fs.dirtyMu.Lock()
+	dirty, serr := fs.dirty, fs.syncErr
+	fs.dirtyMu.Unlock()
+
+	if !dirty {
+		t.Error("a failed sync must leave the file marked dirty")
+	}
+	if serr == nil {
+		t.Error("a failed sync must be remembered")
+	}
+}
