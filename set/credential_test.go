@@ -2,7 +2,9 @@ package set
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -183,5 +185,153 @@ func TestMatchedOnIsStable(t *testing.T) {
 	}
 	if !strings.Contains(build(), `["birth_date","family_name","pan"]`) {
 		t.Errorf("matched_on should be sorted: %s", build())
+	}
+}
+
+// TestCallersIdentityIsNotMutated: Identity is a pointer and MatchedOn a
+// slice, so writing through them would reach into the caller's struct -
+// and two goroutines issuing against one shared identity would race,
+// which is how a credential gets recorded against someone else's claims.
+func TestCallersIdentityIsNotMutated(t *testing.T) {
+	shared := &MatchedIdentity{Source: "navet", MatchedOn: []string{"pan", "birth_date"}}
+	c := CredentialIssued{
+		Status:   &CredentialStatus{StatusList: StatusListEntry{URI: "https://s/1", Index: 1}},
+		Identity: shared,
+	}
+
+	if _, err := NewCredentialIssued(c, map[string]any{"pan": "A"}, ClaimPolicy{}); err != nil {
+		t.Fatal(err)
+	}
+	if shared.Claims != nil {
+		t.Error("the caller's identity must not acquire claims")
+	}
+	if got := strings.Join(shared.MatchedOn, ","); got != "pan,birth_date" {
+		t.Errorf("the caller's MatchedOn was reordered in place: %s", got)
+	}
+}
+
+// TestConcurrentIssuanceKeepsClaimsWithTheirCredential is the race the
+// aliasing caused: one shared identity, two subjects, and each record
+// must carry its own.
+func TestConcurrentIssuanceKeepsClaimsWithTheirCredential(t *testing.T) {
+	shared := &MatchedIdentity{Source: "navet", MatchedOn: []string{"pan"}}
+
+	const n = 64
+	results := make([]string, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			want := fmt.Sprintf("pan-%d", i)
+			data, err := NewCredentialIssued(CredentialIssued{
+				Status:   &CredentialStatus{StatusList: StatusListEntry{URI: "https://s/1", Index: i}},
+				Identity: shared,
+			}, map[string]any{"pan": want}, ClaimPolicy{})
+			if err != nil {
+				results[i] = "error: " + err.Error()
+				return
+			}
+			encoded, _ := json.Marshal(data["identity"])
+			if !strings.Contains(string(encoded), want) {
+				results[i] = fmt.Sprintf("record %d carries %s, not %s", i, encoded, want)
+			}
+		}(i)
+	}
+	wg.Wait()
+	for _, r := range results {
+		if r != "" {
+			t.Error(r)
+		}
+	}
+}
+
+// TestFilteredClaimsDoNotLeavePlaintext: when the allowlist removes every
+// claim, a caller's prepopulated map must not survive into the record.
+func TestFilteredClaimsDoNotLeavePlaintext(t *testing.T) {
+	c := CredentialIssued{
+		Status: &CredentialStatus{StatusList: StatusListEntry{URI: "https://s/1", Index: 1}},
+		Identity: &MatchedIdentity{
+			Claims: map[string]any{"personal_administrative_number": "19700101-1234"},
+		},
+	}
+	data, err := NewCredentialIssued(c, map[string]any{"given_name": "Ada"},
+		ClaimPolicy{Include: []string{"nothing_matches"}, Hash: true, Salt: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ := json.Marshal(data)
+	if strings.Contains(string(encoded), "19700101-1234") {
+		t.Errorf("a prepopulated claim survived a filtering policy: %s", encoded)
+	}
+	if strings.Contains(string(encoded), "Ada") {
+		t.Errorf("a claim outside the allowlist was recorded: %s", encoded)
+	}
+	if strings.Contains(string(encoded), `"claims_hashed":true`) {
+		t.Errorf("claims_hashed must not be set when no claims were recorded: %s", encoded)
+	}
+}
+
+// TestStructAndMapHashAlike: json.Marshal writes struct fields in
+// declaration order and map keys sorted, so the same address as a struct
+// and as a map would otherwise produce different digests - and a backend
+// reconstructing the claim would fail to match an issuance it should.
+func TestStructAndMapHashAlike(t *testing.T) {
+	type address struct {
+		Zip  string `json:"zip"`
+		City string `json:"city"`
+	}
+	policy := ClaimPolicy{Hash: true, Salt: "s"}
+
+	asStruct, err := policy.Apply(map[string]any{"address": address{Zip: "11122", City: "Stockholm"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	asMap, err := policy.Apply(map[string]any{"address": map[string]any{
+		"city": "Stockholm", "zip": "11122",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if asStruct["address"] != asMap["address"] {
+		t.Error("the same address must hash alike however it was built")
+	}
+}
+
+// TestNonIntegerNumbersAreRefused: two runtimes need not print a float
+// alike, and a digest that silently differs between issuer and consumer
+// is worse than a value this package declines to take.
+func TestNonIntegerNumbersAreRefused(t *testing.T) {
+	policy := ClaimPolicy{Hash: true}
+	if _, err := policy.Apply(map[string]any{"score": 1.5}); err == nil {
+		t.Error("a non-integer number must be refused rather than guessed at")
+	}
+	if _, err := policy.Apply(map[string]any{"count": 42}); err != nil {
+		t.Errorf("integers must still hash: %v", err)
+	}
+	// Large integers keep their exact value.
+	big, err := policy.Apply(map[string]any{"id": int64(9007199254740993)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _ := policy.Apply(map[string]any{"id": int64(9007199254740992)})
+	if big["id"] == other["id"] {
+		t.Error("two different int64 ids must not hash alike")
+	}
+}
+
+// TestLargeIntegerClaimsSurviveIntoTheRecord: a plain decode would round
+// this to 9007199254740992, and the record would be signed over a number
+// nobody supplied.
+func TestLargeIntegerClaimsSurviveIntoTheRecord(t *testing.T) {
+	data, err := NewCredentialIssued(CredentialIssued{
+		Status: &CredentialStatus{StatusList: StatusListEntry{URI: "https://s/1", Index: 1}},
+	}, map[string]any{"id": int64(9007199254740993)}, ClaimPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ := json.Marshal(data)
+	if !strings.Contains(string(encoded), "9007199254740993") {
+		t.Errorf("the exact id must reach the record: %s", encoded)
 	}
 }

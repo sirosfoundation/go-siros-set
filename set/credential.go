@@ -1,11 +1,13 @@
 package set
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 )
 
 // This file carries the payload for EventCredentialIssued.
@@ -147,22 +149,132 @@ func (p ClaimPolicy) Apply(claims map[string]any) (map[string]any, error) {
 //
 // The claim name and the salt are inside the digest, so the same value
 // under two names does not collide and a digest cannot be carried from
-// one deployment to another. The value goes in as canonical JSON, so a
-// number and the string of that number stay distinct - a consumer
-// matching on a personal number must not match a different type that
-// prints the same.
+// one deployment to another.
+//
+// The value is reduced to a canonical form first. json.Marshal is not
+// enough on its own: it sorts map keys but writes struct fields in
+// declaration order, so an address as a Go struct and the same address
+// decoded into a map produce different bytes and therefore different
+// digests - and a backend reconstructing the claim would fail to match
+// an issuance it should have matched.
 func hashClaim(salt, name string, v any) (string, error) {
-	encoded, err := json.Marshal(v)
+	canonical, err := canonicalJSON(v)
 	if err != nil {
 		return "", err
 	}
 	h := sha256.New()
 	// Length-prefixed, so ("ab","c") and ("a","bc") cannot collide.
-	for _, part := range [][]byte{[]byte(salt), []byte(name), encoded} {
+	for _, part := range [][]byte{[]byte(salt), []byte(name), canonical} {
 		_, _ = fmt.Fprintf(h, "%d:", len(part))
 		_, _ = h.Write(part)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// canonicalJSON renders a value so that anything meaning the same thing
+// renders the same way: object keys sorted, numbers as their exact
+// literal, and no insignificant whitespace.
+//
+// Floating-point values are refused rather than guessed at. Two runtimes
+// rarely agree on how to print one, and a digest that silently differs
+// between the issuer and the backend matching against it is worse than a
+// value this package would not accept in the first place.
+func canonicalJSON(v any) ([]byte, error) {
+	decoded, err := decodeWithExactNumbers(v)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if err := writeCanonical(&buf, decoded); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// decodeWithExactNumbers rounds a value through JSON, keeping numbers as
+// their literal text. Structs become maps on the way, which is what makes
+// field order stop mattering.
+func decodeWithExactNumbers(v any) (any, error) {
+	encoded, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(encoded))
+	dec.UseNumber()
+	var out any
+	if err := dec.Decode(&out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func writeCanonical(buf *bytes.Buffer, v any) error {
+	switch t := v.(type) {
+	case nil:
+		buf.WriteString("null")
+		return nil
+	case bool:
+		if t {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+		return nil
+	case string:
+		encoded, err := json.Marshal(t)
+		if err != nil {
+			return err
+		}
+		buf.Write(encoded)
+		return nil
+	case json.Number:
+		if _, err := t.Int64(); err != nil {
+			if _, uerr := strconv.ParseUint(t.String(), 10, 64); uerr != nil {
+				return fmt.Errorf(
+					"set: cannot hash the non-integer number %s: two runtimes need not print it alike, "+
+						"so the digest would not match the one a consumer computes", t.String())
+			}
+		}
+		buf.WriteString(t.String())
+		return nil
+	case []any:
+		buf.WriteByte('[')
+		for i, item := range t {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeCanonical(buf, item); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+		return nil
+	case map[string]any:
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		buf.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			encoded, err := json.Marshal(k)
+			if err != nil {
+				return err
+			}
+			buf.Write(encoded)
+			buf.WriteByte(':')
+			if err := writeCanonical(buf, t[k]); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+		return nil
+	default:
+		return fmt.Errorf("set: cannot hash a value of type %T", v)
+	}
 }
 
 // NewCredentialIssued builds the event data for a credential issuance.
@@ -183,29 +295,50 @@ func NewCredentialIssued(c CredentialIssued, claims map[string]any, policy Claim
 	if err != nil {
 		return nil, err
 	}
-	if len(recorded) > 0 {
-		if c.Identity == nil {
-			c.Identity = &MatchedIdentity{}
+
+	// c arrives by value, but Identity is a pointer and MatchedOn is a
+	// slice, so writing through them would reach into the caller's own
+	// struct - and two goroutines issuing against one shared identity
+	// would then race, which is how a credential ends up recorded
+	// against someone else's claims. Everything below works on a copy.
+	if c.Identity != nil || len(recorded) > 0 {
+		identity := MatchedIdentity{}
+		if c.Identity != nil {
+			identity = *c.Identity
+			if c.Identity.MatchedOn != nil {
+				identity.MatchedOn = append([]string(nil), c.Identity.MatchedOn...)
+			}
 		}
-		c.Identity.Claims = recorded
-		c.Identity.ClaimsHashed = policy.Hash
-	}
-	if c.Identity != nil && len(c.Identity.MatchedOn) > 0 {
+		// Claims come from the policy or not at all. Leaving a caller's
+		// prepopulated map in place would publish values the policy was
+		// told to filter out or hash, and could attach a previous
+		// subject's claims to this credential.
+		identity.Claims = recorded
+		identity.ClaimsHashed = policy.Hash && len(recorded) > 0
+
 		// Stable order: these records are compared across runs.
-		sort.Strings(c.Identity.MatchedOn)
+		sort.Strings(identity.MatchedOn)
+		c.Identity = &identity
 	}
 
 	return toEventData(c)
 }
 
 // toEventData renders a payload as the map the record carries.
+//
+// Numbers are decoded as json.Number, not float64. A plain decode would
+// round int64(9007199254740993) to 9007199254740992 on the way in, and
+// the record would then be signed over a number nobody supplied - so an
+// identity claim carrying a long numeric id would identify someone else.
 func toEventData(v any) (map[string]any, error) {
 	encoded, err := json.Marshal(v)
 	if err != nil {
 		return nil, fmt.Errorf("set: cannot encode event data: %w", err)
 	}
+	dec := json.NewDecoder(bytes.NewReader(encoded))
+	dec.UseNumber()
 	var out map[string]any
-	if err := json.Unmarshal(encoded, &out); err != nil {
+	if err := dec.Decode(&out); err != nil {
 		return nil, fmt.Errorf("set: cannot encode event data: %w", err)
 	}
 	return out, nil

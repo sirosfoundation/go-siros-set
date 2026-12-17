@@ -176,6 +176,14 @@ set.ClaimPolicy{
 }
 ```
 
+Values are reduced to a canonical form before hashing - object keys
+sorted, numbers as their exact literal - so the same address hashes alike
+whether it was built as a Go struct or decoded into a map. Non-integer
+numbers are refused rather than guessed at: two runtimes need not print a
+float the same way, and a digest that silently differs between the issuer
+and the backend matching against it is worse than a value this package
+declines to take.
+
 Hashing keeps the record useful for the job it exists to do: the same
 identity hashes to the same digest, so a backend can still match a
 subject it already knows without the log holding the value in the clear.
