@@ -35,9 +35,12 @@ package emit
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
 	"sync"
+	"time"
 
 	"github.com/go-jose/go-jose/v4"
 
@@ -54,10 +57,14 @@ const DefaultBlockSize uint64 = 100
 // the previous compact JWS, providing per-node tamper evidence without
 // any external coordination.
 type Emitter struct {
-	logger    *slog.Logger
-	signer    jose.Signer
-	issuer    string
-	blockSize uint64
+	// sink is where records land. Exactly one of sink and logger is used;
+	// logger is the compatibility path and cannot report write failures.
+	sink       Sink
+	logger     *slog.Logger
+	signer     jose.Signer
+	issuer     string
+	blockSize  uint64
+	failClosed bool
 
 	// Hash chain state (protected by mu)
 	mu       sync.Mutex
@@ -68,10 +75,37 @@ type Emitter struct {
 // Option configures an Emitter.
 type Option func(*Emitter)
 
-// WithLogger sets a custom slog.Logger. Defaults to slog.Default().
+// WithLogger mixes records into an existing slog stream.
+//
+// The escape hatch, kept for services that want audit records inline with
+// their operational logs. It cannot report delivery failures - slog's
+// methods return nothing - so an Emitter built this way advances its hash
+// chain over records it cannot confirm. Prefer WithSink or FromConfig
+// where tamper evidence is the point.
 func WithLogger(l *slog.Logger) Option {
 	return func(e *Emitter) {
 		e.logger = l
+		e.sink = nil
+	}
+}
+
+// WithSink sends records to a destination that reports write failures.
+func WithSink(s Sink) Option {
+	return func(e *Emitter) {
+		e.sink = s
+		e.logger = nil
+	}
+}
+
+// WithFailClosed records whether the caller should refuse an operation it
+// could not audit.
+//
+// The Emitter does not enforce this - it has no idea what operation was
+// being audited - but it carries the flag so one configuration setting
+// reaches the call sites that must honour it. See Emitter.FailClosed.
+func WithFailClosed(b bool) Option {
+	return func(e *Emitter) {
+		e.failClosed = b
 	}
 }
 
@@ -95,10 +129,28 @@ func New(issuer string, signer jose.Signer, opts ...Option) *Emitter {
 	for _, opt := range opts {
 		opt(e)
 	}
-	if e.logger == nil {
-		e.logger = slog.Default()
+	if e.sink == nil && e.logger == nil {
+		// stderr, as before, but as a sink: the default path can now say
+		// when a record did not land.
+		e.sink = newWriterSink(os.Stderr, false)
 	}
 	return e
+}
+
+// FailClosed reports whether a caller that could not emit should refuse
+// the operation it was auditing.
+func (e *Emitter) FailClosed() bool {
+	return e.failClosed
+}
+
+// Close releases the sink, if this Emitter owns one.
+func (e *Emitter) Close() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.sink == nil {
+		return nil
+	}
+	return e.sink.Close()
 }
 
 // Emit creates, signs, and logs a SET record.
@@ -130,14 +182,6 @@ func (e *Emitter) EmitRecord(rec *set.Record) error {
 		return fmt.Errorf("emit: sign: %w", err)
 	}
 
-	// Advance chain state
-	h := sha256.Sum256([]byte(compact))
-	e.prevHash = hex.EncodeToString(h[:])
-	e.blockSeq++
-	if e.blockSize > 0 && e.blockSeq >= e.blockSize {
-		e.blockSeq = 0
-	}
-
 	// Extract the first event URI for the log line hint
 	var eventHint string
 	for uri := range rec.Events {
@@ -145,17 +189,74 @@ func (e *Emitter) EmitRecord(rec *set.Record) error {
 		break
 	}
 
-	attrs := []any{
-		"type", "secevent",
-		"jws", compact,
-		"event", eventHint,
-		"iss", rec.Issuer,
-		"bseq", rec.BlockSeq,
-	}
-	if rec.Prev != "" {
-		attrs = append(attrs, "prev", rec.Prev)
+	if err := e.deliver(rec, compact, eventHint); err != nil {
+		// The chain does NOT advance. This record never reached the
+		// destination, so the next one takes its place in the chain and
+		// the stream stays continuous. Advancing here would leave a gap,
+		// and a gap is indistinguishable from a deletion - which is the
+		// one thing a tamper-evidence log must never produce by itself.
+		return err
 	}
 
-	e.logger.Info("secevent", attrs...)
+	h := sha256.Sum256([]byte(compact))
+	e.prevHash = hex.EncodeToString(h[:])
+	e.blockSeq++
+	if e.blockSize > 0 && e.blockSeq >= e.blockSize {
+		e.blockSeq = 0
+	}
 	return nil
+}
+
+// deliver writes one record, through whichever path this Emitter was
+// built with.
+func (e *Emitter) deliver(rec *set.Record, compact, eventHint string) error {
+	if e.logger != nil {
+		attrs := []any{
+			"type", "secevent",
+			"jws", compact,
+			"event", eventHint,
+			"iss", rec.Issuer,
+			"bseq", rec.BlockSeq,
+		}
+		if rec.Prev != "" {
+			attrs = append(attrs, "prev", rec.Prev)
+		}
+		e.logger.Info("secevent", attrs...)
+		// slog reports nothing, so neither can we. Documented on
+		// WithLogger rather than papered over here.
+		return nil
+	}
+
+	line := logLine{
+		Time:     time.Now().UTC().Format(time.RFC3339Nano),
+		Level:    "INFO",
+		Msg:      "secevent",
+		Type:     "secevent",
+		JWS:      compact,
+		Event:    eventHint,
+		Issuer:   rec.Issuer,
+		BlockSeq: rec.BlockSeq,
+		Prev:     rec.Prev,
+	}
+	encoded, err := json.Marshal(line)
+	if err != nil {
+		return fmt.Errorf("emit: encode log line: %w", err)
+	}
+	return e.sink.WriteRecord(encoded)
+}
+
+// logLine is the JSON shape the checkpointer filters on. The field names
+// and the type="secevent" marker are the wire contract with
+// cmd/set-checkpoint and with the Rust port; time/level/msg are there so
+// the line reads like the slog output it replaces.
+type logLine struct {
+	Time     string `json:"time"`
+	Level    string `json:"level"`
+	Msg      string `json:"msg"`
+	Type     string `json:"type"`
+	JWS      string `json:"jws"`
+	Event    string `json:"event"`
+	Issuer   string `json:"iss"`
+	BlockSeq uint64 `json:"bseq"`
+	Prev     string `json:"prev,omitempty"`
 }

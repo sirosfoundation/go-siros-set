@@ -1,0 +1,510 @@
+package emit
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sirosfoundation/go-siros-set/set"
+)
+
+func sinkTestSigner(t *testing.T) (*Emitter, *ecdsa.PrivateKey) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+	signer, err := set.NewSigner(key, "ES256", "test-key")
+	if err != nil {
+		t.Fatalf("signer: %v", err)
+	}
+	return New("https://test.siros.org", signer), key
+}
+
+// failingSink is a destination that refuses, so the emitter's behaviour
+// on a failed delivery can be observed at all.
+type failingSink struct {
+	mu     sync.Mutex
+	fail   bool
+	lines  [][]byte
+	closed bool
+}
+
+func (s *failingSink) WriteRecord(line []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fail {
+		return errors.New("sink refused")
+	}
+	s.lines = append(s.lines, append([]byte(nil), line...))
+	return nil
+}
+
+func (s *failingSink) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	return nil
+}
+
+// TestEmitReportsDeliveryFailure is finding 1 of #8.
+//
+// Emit used to call slog, which returns nothing, so a broken pipe or a
+// full disk made records vanish while Emit answered nil.
+func TestEmitReportsDeliveryFailure(t *testing.T) {
+	sink := &failingSink{fail: true}
+	e, _ := sinkTestSigner(t)
+	WithSink(sink)(e)
+
+	if err := e.Emit(set.EventCredentialIssued, nil); err == nil {
+		t.Fatal("a sink that refused the record must not produce a nil error")
+	}
+}
+
+// TestChainDoesNotAdvanceOverAnUndeliveredRecord is why finding 1 is a
+// correctness gap rather than an ops annoyance.
+//
+// If the chain advances over a record nobody received, the stream has a
+// hole: the next record points at a hash no verifier can find. That is
+// indistinguishable from someone deleting a record, which is the single
+// thing a tamper-evidence log must never manufacture on its own.
+func TestChainDoesNotAdvanceOverAnUndeliveredRecord(t *testing.T) {
+	sink := &failingSink{}
+	e, _ := sinkTestSigner(t)
+	WithSink(sink)(e)
+
+	if err := e.Emit(set.EventCredentialIssued, nil); err != nil {
+		t.Fatalf("first emit: %v", err)
+	}
+	afterFirst := e.prevHash
+	if afterFirst == "" {
+		t.Fatal("a delivered record must advance the chain")
+	}
+
+	// A record the destination refuses.
+	sink.fail = true
+	if err := e.Emit(set.EventCredentialFailed, nil); err == nil {
+		t.Fatal("expected the refusal to surface")
+	}
+	if e.prevHash != afterFirst {
+		t.Fatal("the chain advanced over a record that never landed, leaving a gap a verifier cannot tell from a deletion")
+	}
+
+	// The next delivered record takes the refused one's place, so the
+	// stream a verifier reads is continuous.
+	sink.fail = false
+	if err := e.Emit(set.EventVPAccepted, nil); err != nil {
+		t.Fatalf("third emit: %v", err)
+	}
+
+	var second struct {
+		Prev string `json:"prev"`
+		JWS  string `json:"jws"`
+	}
+	if err := json.Unmarshal(sink.lines[1], &second); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if second.Prev != afterFirst {
+		t.Fatalf("the surviving record should chain to the last delivered one: got %q want %q", second.Prev, afterFirst)
+	}
+	if len(sink.lines) != 2 {
+		t.Fatalf("only delivered records belong in the stream: got %d lines", len(sink.lines))
+	}
+}
+
+// TestOpenRejectsWhatItCannotUse covers startup validation: a deployment
+// that named an unusable destination finds out at boot, not at the first
+// audited operation.
+func TestOpenRejectsWhatItCannotUse(t *testing.T) {
+	for name, dest := range map[string]string{
+		"an unknown scheme":       "kafka://collector/audit",
+		"no scheme at all":        "/var/log/audit.log",
+		"plaintext http":          "http://collector.siros.org/audit",
+		"a relative file path":    "file://relative/path.log",
+		"an unparseable fsync":    "file:///tmp/x.log?fsync=sometimes",
+		"a negative fsync window": "file:///tmp/x.log?fsync=interval:-5s",
+		"a non-duration interval": "file:///tmp/x.log?fsync=interval:soon",
+		"a unix path that is rel": "unix://sock",
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, err := Open(dest)
+			if err == nil {
+				_ = s.Close()
+				t.Fatalf("Open(%q) must refuse at startup", dest)
+			}
+		})
+	}
+}
+
+// TestOpenNamesTheSchemesItAccepts: the refusal has to be actionable, so
+// it lists what would have worked.
+func TestOpenNamesTheSchemesItAccepts(t *testing.T) {
+	_, err := Open("kafka://collector/audit")
+	if err == nil {
+		t.Fatal("expected a refusal")
+	}
+	for _, want := range []string{"stderr", "stdout", "file", "unix", "https"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal should name %q as an option: %s", want, err)
+		}
+	}
+}
+
+func TestOpenStdStreams(t *testing.T) {
+	for _, dest := range []string{"stderr", "stdout", ""} {
+		s, err := FromConfig(AuditCfg{Destination: dest})
+		if err != nil {
+			t.Fatalf("FromConfig(%q): %v", dest, err)
+		}
+		if err := s.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	}
+}
+
+func TestFileSinkWritesAndSyncs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+
+	s, err := Open("file://" + path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := s.WriteRecord([]byte(`{"type":"secevent","jws":"abc"}`)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if string(got) != `{"type":"secevent","jws":"abc"}`+"\n" {
+		t.Fatalf("one JSON line with a trailing newline, got %q", got)
+	}
+}
+
+// TestFileSinkAppends: an audit file is never truncated, because the
+// records already in it are the point.
+func TestFileSinkAppends(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	if err := os.WriteFile(path, []byte("{\"existing\":true}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Open("file://" + path + "?fsync=interval:1h")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := s.WriteRecord([]byte(`{"type":"secevent"}`)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	// Close syncs even on an interval policy, so nothing is lost at
+	// shutdown - the records a shutdown audit most wants.
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	got, _ := os.ReadFile(path)
+	if !strings.HasPrefix(string(got), `{"existing":true}`) {
+		t.Fatal("the file was truncated; audit records must survive a restart")
+	}
+	if !strings.Contains(string(got), `{"type":"secevent"}`) {
+		t.Fatal("the new record was not appended")
+	}
+}
+
+func TestFileSinkRefusesAnUnwritablePath(t *testing.T) {
+	_, err := Open("file:///nonexistent-directory-abc123/audit.log")
+	if err == nil {
+		t.Fatal("a path that cannot be opened must be refused at startup")
+	}
+}
+
+func TestUnixSinkWrites(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "audit.sock")
+
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Skipf("unix sockets unavailable: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	got := make(chan string, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		b := make([]byte, 256)
+		n, _ := conn.Read(b)
+		got <- string(b[:n])
+	}()
+
+	s, err := Open("unix://" + sock)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := s.WriteRecord([]byte(`{"type":"secevent"}`)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	select {
+	case line := <-got:
+		if line != `{"type":"secevent"}`+"\n" {
+			t.Fatalf("collector saw %q", line)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("collector never received the record")
+	}
+	_ = s.Close()
+}
+
+func TestUnixSinkRefusesAMissingSocket(t *testing.T) {
+	_, err := Open("unix://" + filepath.Join(t.TempDir(), "absent.sock"))
+	if err == nil {
+		t.Fatal("a socket nothing is listening on must be refused at startup")
+	}
+}
+
+func TestHTTPSSinkReportsCollectorRefusal(t *testing.T) {
+	var gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b := make([]byte, 256)
+		n, _ := r.Body.Read(b)
+		gotBody = string(b[:n])
+		if r.URL.Path == "/refuse" {
+			w.WriteHeader(http.StatusInsufficientStorage)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	// httptest gives http://; exercise the sink directly so the transport
+	// is the same code path the https scheme produces.
+	ok := &httpSink{url: srv.URL + "/accept", client: srv.Client()}
+	if err := ok.WriteRecord([]byte(`{"type":"secevent"}`)); err != nil {
+		t.Fatalf("a 204 is success: %v", err)
+	}
+	if gotBody != `{"type":"secevent"}` {
+		t.Fatalf("collector saw %q", gotBody)
+	}
+
+	bad := &httpSink{url: srv.URL + "/refuse", client: srv.Client()}
+	err := bad.WriteRecord([]byte(`{"type":"secevent"}`))
+	if err == nil {
+		t.Fatal("a 507 from the collector must surface as an error")
+	}
+	if !strings.Contains(err.Error(), "507") {
+		t.Errorf("the error should carry the status: %s", err)
+	}
+}
+
+func TestFailClosedIsCarried(t *testing.T) {
+	e, _ := sinkTestSigner(t)
+	if e.FailClosed() {
+		t.Error("default is fail-open, as the config default says")
+	}
+	WithFailClosed(true)(e)
+	if !e.FailClosed() {
+		t.Error("the flag must reach the call sites that honour it")
+	}
+}
+
+// TestDefaultSinkOutputIsIngestible pins the wire contract with
+// cmd/set-checkpoint and with the Rust port.
+//
+// The default destination changed from slog.Default() to a JSON-line
+// sink on stderr. That is deliberate - slog's own default is a TEXT
+// handler, so the previous default produced lines ExtractJWS could not
+// parse at all, and a service only got ingestible output by installing a
+// JSON handler itself. The destination is still stderr; the bytes are now
+// the ones the checkpointer documents.
+func TestDefaultSinkOutputIsIngestible(t *testing.T) {
+	captured := &failingSink{}
+	e, _ := sinkTestSigner(t)
+	WithSink(captured)(e)
+
+	if err := e.EmitWithSubject(set.EventCredentialIssued, "urn:uuid:cred-1", map[string]any{
+		"status_list_entry": 42,
+	}); err != nil {
+		t.Fatalf("emit: %v", err)
+	}
+	if err := e.Emit(set.EventStatusRevoked, nil); err != nil {
+		t.Fatalf("emit: %v", err)
+	}
+
+	if len(captured.lines) != 2 {
+		t.Fatalf("expected 2 lines, got %d", len(captured.lines))
+	}
+
+	// What the checkpointer actually does with each line.
+	for i, line := range captured.lines {
+		jws, ok := ExtractJWS(line)
+		if !ok {
+			t.Fatalf("line %d is not recognised as a secevent: %s", i, line)
+		}
+		if jws == "" {
+			t.Fatalf("line %d carried no JWS", i)
+		}
+	}
+
+	// And the routing hints the doc comment promises.
+	var first struct {
+		Type  string `json:"type"`
+		Event string `json:"event"`
+		Iss   string `json:"iss"`
+		Msg   string `json:"msg"`
+		Prev  string `json:"prev"`
+	}
+	if err := json.Unmarshal(captured.lines[0], &first); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if first.Type != "secevent" || first.Msg != "secevent" {
+		t.Errorf("type/msg markers: %+v", first)
+	}
+	if first.Event != string(set.EventCredentialIssued) {
+		t.Errorf("event hint = %q", first.Event)
+	}
+	if first.Iss != "https://test.siros.org" {
+		t.Errorf("iss = %q", first.Iss)
+	}
+	// prev is omitted at chain start, present afterwards.
+	if first.Prev != "" {
+		t.Errorf("the first record starts the chain, so prev must be absent: %q", first.Prev)
+	}
+	var second struct {
+		Prev string `json:"prev"`
+	}
+	_ = json.Unmarshal(captured.lines[1], &second)
+	if second.Prev == "" {
+		t.Error("the second record must carry the chain hash")
+	}
+}
+
+// TestWithLoggerStillWorks: the escape hatch keeps working for services
+// that want records inline with their operational logs.
+func TestWithLoggerStillWorks(t *testing.T) {
+	var buf strings.Builder
+	e, _ := sinkTestSigner(t)
+	WithLogger(slogJSON(&buf))(e)
+
+	if err := e.Emit(set.EventVPRejected, map[string]any{"reason": "audience"}); err != nil {
+		t.Fatalf("emit: %v", err)
+	}
+	if _, ok := ExtractJWS([]byte(strings.TrimSpace(buf.String()))); !ok {
+		t.Fatalf("slog path should still produce an ingestible line: %s", buf.String())
+	}
+}
+
+func slogJSON(w *strings.Builder) *slog.Logger {
+	return slog.New(slog.NewJSONHandler(w, nil))
+}
+
+// TestOpenHTTPSBuildsASink covers the scheme wiring. The round trip
+// itself is covered against a test server above; what is checked here is
+// that https:// is accepted and produces a usable sink.
+func TestOpenHTTPSBuildsASink(t *testing.T) {
+	s, err := Open("https://collector.siros.org/audit")
+	if err != nil {
+		t.Fatalf("https must be accepted: %v", err)
+	}
+	if _, ok := s.(*httpSink); !ok {
+		t.Fatalf("https:// should build an httpSink, got %T", s)
+	}
+	if err := s.Close(); err != nil {
+		t.Errorf("close: %v", err)
+	}
+}
+
+// TestIntervalFsyncSyncsInBackground covers the periodic policy: records
+// reach the disk without an fsync on every write.
+func TestIntervalFsyncSyncsInBackground(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	s, err := Open("file://" + path + "?fsync=interval:20ms")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if err := s.WriteRecord([]byte(`{"type":"secevent","jws":"a"}`)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	// The loop syncs what is dirty; the bytes are visible either way, so
+	// what is asserted is that the loop runs and clears the flag rather
+	// than wedging.
+	fs, ok := s.(*fileSink)
+	if !ok {
+		t.Fatalf("expected a fileSink, got %T", s)
+	}
+	deadline := time.After(3 * time.Second)
+	for {
+		fs.dirtyMu.Lock()
+		dirty := fs.dirty
+		fs.dirtyMu.Unlock()
+		if !dirty {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("the interval sync loop never cleared the dirty flag")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	got, _ := os.ReadFile(path)
+	if !strings.Contains(string(got), `"jws":"a"`) {
+		t.Fatalf("record not on disk: %q", got)
+	}
+}
+
+// TestEmitterCloseReleasesTheSink: an Emitter that owns a sink closes it,
+// so a file policy gets its final sync.
+func TestEmitterCloseReleasesTheSink(t *testing.T) {
+	sink := &failingSink{}
+	e, _ := sinkTestSigner(t)
+	WithSink(sink)(e)
+
+	if err := e.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if !sink.closed {
+		t.Fatal("Emitter.Close must release its sink")
+	}
+}
+
+// TestShortWriteIsReportedAsFailure: a writer that accepts only part of
+// the line has not stored the record, and must not advance the chain.
+func TestShortWriteIsReportedAsFailure(t *testing.T) {
+	s := &writerSink{w: shortWriter{}}
+	err := s.WriteRecord([]byte(`{"type":"secevent"}`))
+	if err == nil {
+		t.Fatal("a short write must surface")
+	}
+	if !strings.Contains(err.Error(), "short write") {
+		t.Errorf("the error should say what happened: %s", err)
+	}
+}
+
+type shortWriter struct{}
+
+func (shortWriter) Write(p []byte) (int, error) { return len(p) / 2, nil }

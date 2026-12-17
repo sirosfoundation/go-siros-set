@@ -52,6 +52,45 @@ const (
 	EventShutdown         EventURI = "urn:siros:audit:system:shutdown"
 )
 
+// Credential transaction events.
+//
+// The domains the issuing and verifying services audit, as distinct from
+// the wallet-backend lifecycle above. Named on the same pattern so one
+// collector sorts every SIROS service's stream by prefix, and mirrored by
+// the Rust siros-set crate so the two emit the same URIs.
+//
+// What belongs in the event data is identifiers - credential id, status
+// list entry, transaction id - and never claim values. An audit record is
+// signed, long-lived, and shipped off the host; a PII payload in one is a
+// PII payload everywhere it is copied.
+const (
+	// EventCredentialIssued records that a credential was issued. The
+	// data ties it to the authentication that authorised it and to the
+	// status list entry that can later revoke it.
+	EventCredentialIssued EventURI = "urn:siros:audit:credential:issued"
+	// EventCredentialFailed records an issuance that was refused or
+	// errored, so a gap in issued credentials has an explanation.
+	EventCredentialFailed EventURI = "urn:siros:audit:credential:failed"
+
+	// EventVPAccepted records a presentation this verifier accepted.
+	EventVPAccepted EventURI = "urn:siros:audit:vp:accepted"
+	// EventVPRejected records one it refused, and why.
+	EventVPRejected EventURI = "urn:siros:audit:vp:rejected"
+
+	// EventReceiptIssued records a transaction receipt handed to a holder.
+	EventReceiptIssued EventURI = "urn:siros:audit:receipt:issued"
+
+	// EventStatusAllocated records a status list entry being assigned to a
+	// credential - the other half of EventCredentialIssued.
+	EventStatusAllocated EventURI = "urn:siros:audit:status:allocated"
+	// EventStatusRevoked records a status list entry being set to revoked.
+	EventStatusRevoked EventURI = "urn:siros:audit:status:revoked"
+
+	// EventFlowTransitioned records a flow moving between states, so a
+	// transaction can be reconstructed from the audit stream alone.
+	EventFlowTransitioned EventURI = "urn:siros:audit:flow:transitioned"
+)
+
 // Record is a Security Event Token (RFC 8417) payload.
 type Record struct {
 	// Standard JWT claims
