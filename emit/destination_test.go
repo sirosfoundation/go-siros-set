@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -949,7 +948,7 @@ func TestNonRegularTargetsRefused(t *testing.T) {
 
 	dir := t.TempDir()
 	fifo := filepath.Join(dir, "p.fifo")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+	if err := makeFifo(fifo); err != nil {
 		t.Skipf("cannot make a FIFO here: %v", err)
 	}
 	// Hold the read end so opening for write does not block.
