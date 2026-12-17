@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -895,5 +896,144 @@ func TestFsyncIntervalGrammarMatchesRust(t *testing.T) {
 		if _, err := parseFsync(q); err == nil {
 			t.Errorf("parseFsync(%q) should be refused", bad)
 		}
+	}
+}
+
+// TestOneWriterPerDestination: two processes can both see an intact tail
+// at startup, and when one leaves a partial line the other appends onto
+// the fragment while its own poisoned flag knows nothing about it.
+// O_APPEND orders writes; it does not make them exclusive.
+func TestOneWriterPerDestination(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+
+	first, err := Open("file://" + path)
+	if err != nil {
+		t.Fatalf("first open: %v", err)
+	}
+	defer func() { _ = first.Close() }()
+
+	second, err := Open("file://" + path)
+	if err == nil {
+		_ = second.Close()
+		t.Fatal("a second writer on the same audit destination must be refused")
+	}
+	if !strings.Contains(err.Error(), "already writing") {
+		t.Errorf("the error should say why: %s", err)
+	}
+
+	// The lock goes with the descriptor, so closing frees it - otherwise
+	// a restart after a crash could never reopen its own audit file.
+	if cerr := first.Close(); cerr != nil {
+		t.Fatalf("close: %v", cerr)
+	}
+	again, err := Open("file://" + path)
+	if err != nil {
+		t.Fatalf("after the first writer closed, reopening must work: %v", err)
+	}
+	_ = again.Close()
+}
+
+// TestNonRegularTargetsRefused: /dev/null stats as an empty, intact
+// destination and then fails its first fsync with EINVAL - and under an
+// interval policy the writes report success while records go nowhere.
+func TestNonRegularTargetsRefused(t *testing.T) {
+	if _, err := os.Stat("/dev/null"); err != nil {
+		t.Skip("no /dev/null here")
+	}
+	if s, err := Open("file:///dev/null"); err == nil {
+		_ = s.Close()
+		t.Fatal("a character device must be refused at startup")
+	} else if !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("the error should say why: %s", err)
+	}
+
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "p.fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("cannot make a FIFO here: %v", err)
+	}
+	// Hold the read end so opening for write does not block.
+	go func() { f, _ := os.OpenFile(fifo, os.O_RDONLY, 0); _ = f }()
+	done := make(chan error, 1)
+	go func() {
+		s, err := Open("file://" + fifo)
+		if err == nil {
+			_ = s.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("a FIFO must be refused at startup")
+		}
+	case <-time.After(5 * time.Second):
+		t.Skip("opening the FIFO blocked; the device case already covers the rule")
+	}
+}
+
+// TestCloseIsIdempotent: an emitter that owns its sink closes it, and the
+// caller that built the sink usually defers a Close too, so the second
+// call is the normal case rather than a misuse.
+func TestCloseIsIdempotent(t *testing.T) {
+	for _, dest := range []string{
+		"file://" + filepath.Join(t.TempDir(), "a.log"),
+		"file://" + filepath.Join(t.TempDir(), "b.log") + "?fsync=interval:1h",
+	} {
+		s, err := Open(dest)
+		if err != nil {
+			t.Fatalf("open %s: %v", dest, err)
+		}
+		if err := s.WriteRecord([]byte(`{"a":1}`)); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		first := s.Close()
+		if first != nil {
+			t.Errorf("first close of %s: %v", dest, first)
+		}
+		// Must not panic on the closed stop channel.
+		if second := s.Close(); second != first {
+			t.Errorf("second close of %s returned %v, want the first result %v", dest, second, first)
+		}
+	}
+}
+
+// TestNewFileIsDurablyCreated: syncing the file alone leaves its name in
+// the directory's unflushed metadata, so the records the default policy
+// already called durable could vanish with the directory entry. The
+// directory is synced on creation, and only on creation.
+func TestNewFileIsDurablyCreated(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fresh.log")
+
+	var synced []string
+	orig := syncParentDirFn
+	syncParentDirFn = func(p string) error { synced = append(synced, p); return orig(p) }
+	defer func() { syncParentDirFn = orig }()
+
+	s, err := Open("file://" + path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if len(synced) != 1 || synced[0] != path {
+		t.Fatalf("creating the audit file must sync its directory; got %v", synced)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	// Reopening an existing file has nothing new to make durable.
+	again, err := Open("file://" + path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = again.Close() }()
+	if len(synced) != 1 {
+		t.Errorf("reopening an existing file should not resync the directory; got %v", synced)
+	}
+
+	// A failure must be reported, not ignored.
+	if err := syncParentDir(filepath.Join(dir, "nope", "x.log")); err == nil {
+		t.Error("an unopenable parent directory must be reported")
 	}
 }

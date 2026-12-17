@@ -103,6 +103,13 @@ if err := e.Emit(set.EventCredentialIssued, data); err != nil && e.FailClosed() 
 }
 ```
 
+A file destination takes an exclusive advisory lock, so one audit file
+has one writer: two processes appending to it would each police only
+their own partial lines. The lock goes with the descriptor, so a crashed
+process frees it and its successor can reopen the file. The destination
+must be a regular file - a device or FIFO silently discards records
+under an interval policy.
+
 The fsync interval is a whole number of seconds, which is the spelling
 the Rust `siros-set` crate parses. Go also accepts a Go duration
 (`interval:30s`, `interval:2m`), but configuration meant to work against

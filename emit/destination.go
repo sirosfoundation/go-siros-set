@@ -160,17 +160,46 @@ func openFile(u *url.URL) (Sink, error) {
 		return nil, err
 	}
 
+	// Whether this process creates the file decides if the directory
+	// entry still has to be made durable; see syncParentDir.
+	_, statErr := os.Stat(path)
+	created := errors.Is(statErr, os.ErrNotExist)
+
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("emit: cannot open audit destination %s: %w", path, err)
+	}
+
+	// Take the writer lock before looking at the tail, so the check and
+	// every append that follows are under the same lock. Two processes
+	// can otherwise both see an intact tail, and when one leaves a
+	// partial line the other appends onto the fragment and reports
+	// success: its own poisoned flag knows nothing about the first.
+	// O_APPEND orders writes, it does not make them exclusive.
+	if err := lockExclusive(f); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("emit: cannot take the writer lock on audit destination %s: %w", path, err)
+	}
+
+	if err := checkWritableTarget(f, path); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+
 	// A process killed mid-write leaves a partial line. Appending to it
 	// splices the next record onto the fragment, which is the corruption
 	// writeLocked refuses to cause within one run - the same check has to
 	// survive a restart, or a crash quietly launders it.
 	if err := checkIntactTail(path); err != nil {
+		_ = f.Close()
 		return nil, err
 	}
 
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("emit: cannot open audit destination %s: %w", path, err)
+	if created {
+		if err := syncParentDirFn(path); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 	}
 
 	s := &fileSink{writerSink: writerSink{w: f}, file: f, policy: policy}
@@ -182,6 +211,49 @@ func openFile(u *url.URL) (Sink, error) {
 		go s.syncLoop()
 	}
 	return s, nil
+}
+
+// checkWritableTarget refuses anything that is not a regular file.
+//
+// file:///dev/null stats as an empty, intact destination and then fails
+// its first fsync with EINVAL - and under an interval policy the writes
+// report success while the records go nowhere at all. Devices, FIFOs and
+// sockets cannot carry an audit log, so they are refused at startup
+// rather than at the first record.
+func checkWritableTarget(f *os.File, path string) error {
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("emit: cannot stat audit destination %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf(
+			"emit: audit destination %s is %s, not a regular file; an audit log cannot be kept on a device, "+
+				"FIFO or socket", path, info.Mode().Type())
+	}
+	return nil
+}
+
+// syncParentDirFn is the durability call for a newly created file. It is
+// a variable so a test can prove openFile makes it, and makes it only on
+// creation.
+var syncParentDirFn = syncParentDir
+
+// syncParentDir makes a newly created audit file's directory entry
+// durable. Syncing the file alone leaves the name itself in the
+// directory's unflushed metadata, so a power loss can take away the file
+// - and with it records the default fsync=always policy has already
+// reported as safely on disk.
+func syncParentDir(path string) error {
+	dir := filepath.Dir(path)
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("emit: cannot open %s to make the audit file durable: %w", dir, err)
+	}
+	defer func() { _ = d.Close() }()
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("emit: cannot fsync %s, so the new audit file may not survive a power loss: %w", dir, err)
+	}
+	return nil
 }
 
 // checkIntactTail refuses a destination whose last line is unterminated.
@@ -358,6 +430,9 @@ type fileSink struct {
 	stop   chan struct{}
 	wg     sync.WaitGroup
 
+	closeOnce sync.Once
+	closeErr  error
+
 	dirtyMu sync.Mutex
 	dirty   bool
 	// syncErr is the fsync failure that ended this sink. It is terminal,
@@ -468,7 +543,16 @@ func (s *fileSink) syncIfDirty() {
 	s.dirty = false
 }
 
+// Close is idempotent. An emitter that owns its sink closes it, and the
+// caller that built the sink usually defers a Close too - so the second
+// call is the normal case, not a misuse, and closing the stop channel
+// twice would panic rather than report anything.
 func (s *fileSink) Close() error {
+	s.closeOnce.Do(func() { s.closeErr = s.shutdown() })
+	return s.closeErr
+}
+
+func (s *fileSink) shutdown() error {
 	if s.ticker != nil {
 		s.ticker.Stop()
 		close(s.stop)
