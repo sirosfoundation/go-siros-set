@@ -35,12 +35,14 @@ package emit
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+
 	"fmt"
 	"log/slog"
 	"os"
 	"sync"
 	"time"
+
+	"github.com/sirosfoundation/go-siros-set/internal/jsonx"
 
 	"github.com/go-jose/go-jose/v4"
 
@@ -255,7 +257,9 @@ func (e *Emitter) deliver(rec *set.Record, compact, eventHint string) error {
 		BlockSeq: rec.BlockSeq,
 		Prev:     rec.Prev,
 	}
-	encoded, err := json.Marshal(line)
+	// Same no-HTML-escaping rule as the payload inside it: the line is
+	// machine-read by a collector, never embedded in a page.
+	encoded, err := jsonx.Marshal(line)
 	if err != nil {
 		return fmt.Errorf("emit: encode log line: %w", err)
 	}

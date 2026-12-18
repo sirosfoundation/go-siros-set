@@ -1,6 +1,7 @@
 package set
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -463,5 +464,80 @@ func TestArraysAndObjectsHashStably(t *testing.T) {
 	d, _ := policy.Apply(map[string]any{"v": map[string]any{"q": 2, "p": 1}})
 	if c["v"] != d["v"] {
 		t.Error("object key order is not meaningful and must not change the digest")
+	}
+}
+
+// TestCanonicalStringsFollowJCSNotGosHTMLEscaping pins the digest to a
+// form another language can reach.
+//
+// encoding/json escapes <, > and & by default so its output is safe to
+// drop into a <script> block. Nothing here goes near HTML, and the
+// escaping made "Smith & Co" hash differently in Go than the same
+// string canonicalised anywhere else - so a revocation backend written
+// against another implementation would silently fail to match exactly
+// the values real names and addresses contain.
+//
+// The expected digests are computed independently of this package, from
+// RFC 8785's string rules (escape only ", \ and the control
+// characters), so the test cannot agree with a bug by sharing it.
+func TestCanonicalStringsFollowJCSNotGosHTMLEscaping(t *testing.T) {
+	policy := ClaimPolicy{Hash: true, Salt: "s"}
+	for value, want := range map[string]string{
+		"Smith & Co": "6797fd703d30958c686700f7818796a90d31aae2e2c59ff196257abe5c9fbacd",
+		"a<b>c":      "d5a9216d832d7e21b86a597e313b6dd79eed36dd537d780a762a664a788fac41",
+		"plain":      "178d62d028bcf44214d58ad4f32ca1837faeccff8ce0a3687ad958802886b760",
+		"Löwe":       "58909c566613b5e6405927fdfca6718461c9a9d3b633819f49377f551e6a548b",
+		"tab\there":  "c95b0f83298018b763b65b6eb89d67a291af276a53b2e2c6eb89610d536dd430",
+	} {
+		got, err := policy.Apply(map[string]any{"n": value})
+		if err != nil {
+			t.Fatalf("%q: %v", value, err)
+		}
+		if got["n"] != want {
+			t.Errorf("%q hashed to %v, want %s", value, got["n"], want)
+		}
+	}
+}
+
+// TestCanonicalFormCarriesNoHTMLEscapes covers the bytes directly, keys
+// included - an escaped key would diverge just as an escaped value does.
+func TestCanonicalFormCarriesNoHTMLEscapes(t *testing.T) {
+	got, err := canonicalJSON(map[string]any{
+		"a&b":  "x<y>z",
+		"<k>":  []any{"p&q"},
+		"nest": map[string]any{"&": "&"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, escape := range []string{"\\u0026", "\\u003c", "\\u003e"} {
+		if bytes.Contains(got, []byte(escape)) {
+			t.Errorf("canonical form carries the HTML escape %s: %s", escape, got)
+		}
+	}
+	const want = `{"<k>":["p&q"],"a&b":"x<y>z","nest":{"&":"&"}}`
+	if string(got) != want {
+		t.Errorf("canonical form = %s, want %s", got, want)
+	}
+}
+
+// TestRoundTripPathsDoNotReintroduceEscaping: decodeWithExactNumbers and
+// toEventData marshal and decode again, which is only safe because the
+// two cancel. If one side stopped escaping and the other did not, a
+// value would change on the way through.
+func TestRoundTripPathsDoNotReintroduceEscaping(t *testing.T) {
+	const value = "Smith & Co <ops>"
+	rec, err := NewCredentialIssued(CredentialIssued{
+		Status: &CredentialStatus{
+			StatusList: StatusListEntry{URI: "https://status.siros.org/l/1", Index: 1},
+		},
+	}, map[string]any{"who": value}, ClaimPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := rec["identity"].(map[string]any)
+	claims := identity["claims"].(map[string]any)
+	if claims["who"] != value {
+		t.Errorf("the value changed on the way through: %q", claims["who"])
 	}
 }

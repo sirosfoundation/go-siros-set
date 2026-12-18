@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"crypto"
 	"encoding/json"
+
 	"fmt"
 	"time"
+
+	"github.com/sirosfoundation/go-siros-set/internal/jsonx"
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/google/uuid"
@@ -140,7 +143,7 @@ func (r *Record) WithTransaction(txn string) *Record {
 
 // Sign serializes the record as a compact JWS (typ: secevent+jwt).
 func (r *Record) Sign(signer jose.Signer) (string, error) {
-	payload, err := json.Marshal(r)
+	payload, err := jsonx.Marshal(r)
 	if err != nil {
 		return "", fmt.Errorf("set: marshal record: %w", err)
 	}
