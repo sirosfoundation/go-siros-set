@@ -200,11 +200,48 @@ func Parse(compact string, key crypto.PublicKey) (*Record, error) {
 	return &rec, nil
 }
 
-// NewSigner creates a jose.Signer for SET records using the given key.
-func NewSigner(key crypto.Signer, alg jose.SignatureAlgorithm, keyID string) (jose.Signer, error) {
-	opts := (&jose.SignerOptions{}).
+// signerOptions are the JOSE header options every SET record carries.
+//
+// RFC 8417 §2.2 requires typ "secevent+jwt", and a verifier that resolves
+// keys by kid needs the kid. Both constructors below go through here so a
+// record cannot acquire one spelling from one entry point and another from
+// the other - a divergence no test of a single constructor would catch.
+func signerOptions(keyID string) *jose.SignerOptions {
+	return (&jose.SignerOptions{}).
 		WithType("secevent+jwt").
 		WithHeader(jose.HeaderKey("kid"), keyID)
+}
 
-	return jose.NewSigner(jose.SigningKey{Algorithm: alg, Key: key}, opts)
+// NewSigner creates a jose.Signer for SET records using the given key.
+//
+// The key must be one go-jose accepts directly: *ecdsa.PrivateKey,
+// *rsa.PrivateKey, ed25519.PrivateKey. A crypto.Signer that is not one of
+// those - an HSM or KMS handle, say - is refused by go-jose with
+// "unsupported key type", because it cannot reach the private scalar.
+// Use NewOpaqueSigner for those.
+func NewSigner(key crypto.Signer, alg jose.SignatureAlgorithm, keyID string) (jose.Signer, error) {
+	return jose.NewSigner(jose.SigningKey{Algorithm: alg, Key: key}, signerOptions(keyID))
+}
+
+// NewOpaqueSigner creates a jose.Signer for SET records from a key whose
+// private half never leaves its holder: a PKCS#11 token, a cloud KMS, a
+// remote signing service.
+//
+// jose.OpaqueSigner is the interface for that case - go-jose hands it the
+// payload and takes back a signature, rather than reaching for key
+// material it cannot have. The implementation is responsible for the
+// hashing its algorithm calls for, and for returning the signature in the
+// form JWS wants: IEEE P1363 (fixed-width R||S) for ECDSA, not ASN.1 DER.
+//
+// This exists because the obvious alternative does not work: wrapping an
+// HSM in crypto.Signer and passing it to NewSigner fails at construction,
+// so a deployment would discover its audit log cannot be signed only once
+// it tried. It also keeps the header options above in one place, where a
+// change to them reaches every record rather than only those made through
+// one constructor.
+func NewOpaqueSigner(key jose.OpaqueSigner, alg jose.SignatureAlgorithm, keyID string) (jose.Signer, error) {
+	if key == nil {
+		return nil, fmt.Errorf("set: an opaque signer is required")
+	}
+	return jose.NewSigner(jose.SigningKey{Algorithm: alg, Key: key}, signerOptions(keyID))
 }
