@@ -166,6 +166,23 @@ func (e *Emitter) EmitWithSubject(eventURI set.EventURI, subject string, eventDa
 	return e.EmitRecord(rec)
 }
 
+// EmitCredentialIssued records an issuance a revocation backend can act
+// on: the credential's status list entry plus the identity the issuer
+// matched, with claims filtered and optionally hashed by policy.
+//
+// subject is the identifier for the credential's subject; pass "" when
+// there is none to record.
+func (e *Emitter) EmitCredentialIssued(subject string, c set.CredentialIssued, claims map[string]any, policy set.ClaimPolicy) error {
+	data, err := set.NewCredentialIssued(c, claims, policy)
+	if err != nil {
+		return err
+	}
+	if subject != "" {
+		return e.EmitWithSubject(set.EventCredentialIssued, subject, data)
+	}
+	return e.Emit(set.EventCredentialIssued, data)
+}
+
 // EmitRecord signs and logs a pre-built SET record.
 // The record's Prev and BlockSeq fields are set by the emitter to
 // maintain the hash chain — callers should not set them.

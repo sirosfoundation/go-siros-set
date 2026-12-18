@@ -103,3 +103,56 @@ func TestParseInvalidSignature(t *testing.T) {
 		t.Error("expected verification to fail with wrong key")
 	}
 }
+
+// TestPayloadMustHoldOneClaimsObject: reading with a Decoder rather
+// than json.Unmarshal stops at the first value, so a payload carrying
+// two claims objects would parse as the first one - a record two
+// readers could disagree about while both see a valid signature.
+func TestPayloadMustHoldOneClaimsObject(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := NewSigner(key, "ES256", "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sign := func(payload string) string {
+		t.Helper()
+		jws, err := signer.Sign([]byte(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		compact, err := jws.CompactSerialize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return compact
+	}
+
+	const one = `{"iss":"https://a.example","jti":"1","iat":1,"events":{}}`
+
+	for name, payload := range map[string]string{
+		"two objects":    one + ` {"iss":"https://b.example"}`,
+		"trailing array": one + ` [1]`,
+		"trailing junk":  one + ` not-json`,
+	} {
+		if _, err := Parse(sign(payload), &key.PublicKey); err == nil {
+			t.Errorf("%s: must be refused", name)
+		}
+	}
+
+	// Whitespace after the object is not trailing data; a payload with
+	// a trailing newline has to keep working.
+	for name, payload := range map[string]string{
+		"bare":               one,
+		"trailing newline":   one + "\n",
+		"trailing space":     one + "  ",
+		"leading whitespace": " \n" + one,
+	} {
+		if _, err := Parse(sign(payload), &key.PublicKey); err != nil {
+			t.Errorf("%s: must be accepted: %v", name, err)
+		}
+	}
+}

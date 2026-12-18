@@ -1,6 +1,7 @@
 package set
 
 import (
+	"bytes"
 	"crypto"
 	"encoding/json"
 	"fmt"
@@ -174,9 +175,23 @@ func Parse(compact string, key crypto.PublicKey) (*Record, error) {
 		return nil, fmt.Errorf("set: verify signature: %w", err)
 	}
 
+	// UseNumber, so event data keeps the numbers it was signed over.
+	// A plain decode turns every JSON number into a float64, and an
+	// identity claim carrying a long numeric id would come back as a
+	// different id than the signature covers - the writer taking care
+	// over this is no use if the reader undoes it.
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	dec.UseNumber()
 	var rec Record
-	if err := json.Unmarshal(payload, &rec); err != nil {
+	if err := dec.Decode(&rec); err != nil {
 		return nil, fmt.Errorf("set: unmarshal payload: %w", err)
+	}
+	// Decode reads one value and stops, where json.Unmarshal refuses a
+	// payload with anything after it. Keep refusing: a payload holding
+	// two claims objects is one a reader could disagree with another
+	// reader about, and both would hold a valid signature over it.
+	if dec.More() {
+		return nil, fmt.Errorf("set: payload has trailing data after the claims object")
 	}
 
 	return &rec, nil
