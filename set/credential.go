@@ -5,10 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+
 	"fmt"
 	"net/url"
 	"sort"
 	"strconv"
+
+	"github.com/sirosfoundation/go-siros-set/internal/jsonx"
 )
 
 // This file carries the payload for EventCredentialIssued.
@@ -243,7 +246,7 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 		}
 		return nil
 	case string:
-		encoded, err := json.Marshal(t)
+		encoded, err := jsonx.Marshal(t)
 		if err != nil {
 			return err
 		}
@@ -288,7 +291,7 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 			if i > 0 {
 				buf.WriteByte(',')
 			}
-			encoded, err := json.Marshal(k)
+			encoded, err := jsonx.Marshal(k)
 			if err != nil {
 				return err
 			}
