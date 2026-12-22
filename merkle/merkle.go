@@ -83,7 +83,7 @@ func (th *TreeHead) Sign(signer jose.Signer) (*SignedTreeHead, error) {
 
 // Verify checks the JWS signature on a SignedTreeHead.
 func (sth *SignedTreeHead) Verify(key crypto.PublicKey) error {
-	jws, err := jose.ParseSigned(sth.Signature, []jose.SignatureAlgorithm{
+	jws, err := jose.ParseSignedCompact(sth.Signature, []jose.SignatureAlgorithm{
 		jose.ES256,
 		jose.ES384,
 		jose.PS256,
