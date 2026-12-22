@@ -163,7 +163,7 @@ func (r *Record) Sign(signer jose.Signer) (string, error) {
 
 // Parse verifies and parses a compact JWS SET record.
 func Parse(compact string, key crypto.PublicKey) (*Record, error) {
-	jws, err := jose.ParseSigned(compact, []jose.SignatureAlgorithm{
+	jws, err := jose.ParseSignedCompact(compact, []jose.SignatureAlgorithm{
 		jose.ES256,
 		jose.ES384,
 		jose.PS256,
