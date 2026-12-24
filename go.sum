@@ -4,5 +4,5 @@ github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
 github.com/miekg/pkcs11 v1.1.2 h1:/VxmeAX5qU6Q3EwafypogwWbYryHFmF2RpkJmw3m4MQ=
 github.com/miekg/pkcs11 v1.1.2/go.mod h1:XsNlhZGX73bx86s2hdc/FuaLm2CPZJemRLMA+WTFxgs=
-github.com/sirosfoundation/go-cryptoutil/pkcs11pool v0.1.0 h1:J9EoNfcydRpndiGCPNjCYEQ9vOlSSaud6dJLsT9uqQc=
-github.com/sirosfoundation/go-cryptoutil/pkcs11pool v0.1.0/go.mod h1:PwoYYR9iWEZHnzvE5IM5xayE0my3MB+pFaYvkY9Xl1Q=
+github.com/sirosfoundation/go-cryptoutil/pkcs11pool v0.14.0 h1:lDW0h0cCHSbXmngSr+Eos6xT2jnoJTTCxJMxNWwXNBA=
+github.com/sirosfoundation/go-cryptoutil/pkcs11pool v0.14.0/go.mod h1:PwoYYR9iWEZHnzvE5IM5xayE0my3MB+pFaYvkY9Xl1Q=
